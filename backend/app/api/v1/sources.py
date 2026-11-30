@@ -9,8 +9,9 @@ from __future__ import annotations
 import json
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -89,6 +90,7 @@ class SyncJobRead(BaseModel):
     ingested: int
     skipped: int
     failed: int
+    deleted: int = 0
     error: str | None
     started_at: object
     finished_at: object | None
@@ -133,6 +135,7 @@ def _job_to_read(job: ConnectorSyncJob) -> SyncJobRead:
         ingested=job.ingested,
         skipped=job.skipped,
         failed=job.failed,
+        deleted=getattr(job, "deleted", 0) or 0,
         error=job.error,
         started_at=job.started_at,
         finished_at=job.finished_at,
@@ -140,10 +143,32 @@ def _job_to_read(job: ConnectorSyncJob) -> SyncJobRead:
 
 
 
-def _new_job(db: Session, source: DataSource) -> ConnectorSyncJob:
-    job = ConnectorSyncJob(data_source_id=source.id, organization_id=source.organization_id, status="queued")
+def _new_job(
+    db: Session, source: DataSource, idempotency_key: str | None = None
+) -> ConnectorSyncJob:
+    job = ConnectorSyncJob(
+        data_source_id=source.id,
+        organization_id=source.organization_id,
+        status="queued",
+        idempotency_key=idempotency_key,
+    )
     db.add(job)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Concurrent request with the same Idempotency-Key won the insert.
+        db.rollback()
+        existing = (
+            db.query(ConnectorSyncJob)
+            .filter(
+                ConnectorSyncJob.data_source_id == source.id,
+                ConnectorSyncJob.idempotency_key == idempotency_key,
+            )
+            .first()
+        )
+        if existing is not None:
+            return existing
+        raise
     return job
 
 
@@ -355,12 +380,32 @@ def decrypt_credentials_safe(token: str | None) -> dict:
 def trigger_sync(
     source_id: uuid.UUID,
     background_tasks: BackgroundTasks,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     source = _get_owned_source(db, source_id, current_user)
     if source.status == "disabled":
         raise HTTPException(status_code=409, detail={"code": "disabled", "message": "Data source is disabled"})
+
+    key = (idempotency_key or "").strip() or None
+    if key is not None and len(key) > 128:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_idempotency_key", "message": "Idempotency-Key must be 128 characters or fewer"},
+        )
+    if key is not None:
+        replay = (
+            db.query(ConnectorSyncJob)
+            .filter(
+                ConnectorSyncJob.data_source_id == source.id,
+                ConnectorSyncJob.idempotency_key == key,
+            )
+            .order_by(ConnectorSyncJob.created_at.desc())
+            .first()
+        )
+        if replay is not None:
+            return _job_to_read(replay)
 
     # Recover jobs abandoned by an earlier API restart before deciding whether
     # this click is a duplicate of a genuinely running sync.
@@ -369,7 +414,7 @@ def trigger_sync(
     if existing is not None:
         return _job_to_read(existing)
 
-    job = _new_job(db, source)
+    job = _new_job(db, source, idempotency_key=key)
     # Prefer a real Celery worker. If none is consuming the queue, run the sync
     # as an in-process background task so the job never sits queued forever.
     from app.worker.tasks import enqueue_connector_sync

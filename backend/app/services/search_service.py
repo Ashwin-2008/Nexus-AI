@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 
 from app.models.document import Document, DocumentChunk
@@ -147,6 +147,117 @@ def _chunk_context(chunk: DocumentChunk, doc: Document) -> str:
     return " ".join(parts)
 
 
+def _postgres_lexical_search(
+    db: Session,
+    organization_id,
+    query: str,
+    top_k: int,
+    document_ids: list[str] | None = None,
+    *,
+    source_ids: list[str] | None = None,
+    source_types: list[str] | None = None,
+    access_scopes: list[str] | None = None,
+    document_version: int | None = None,
+) -> list[SearchHit] | None:
+    """BM25-equivalent ranking in PostgreSQL using full-text search.
+
+    Returns None when the dialect is not PostgreSQL (SQLite tests) or the
+    query cannot be executed, so the Python BM25 implementation stays the
+    portable fallback. Uses the expression index created in migration 0015.
+    """
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return None
+    conditions = [
+        "dc.organization_id = :org",
+        "to_tsvector('english', coalesce(dc.text, '')) @@ plainto_tsquery('english', :q)",
+        "(dc.chunk_strategy IS NULL OR dc.chunk_strategy <> 'parent_child_parent')",
+    ]
+    params: dict[str, Any] = {"org": str(organization_id), "q": query, "limit": max(int(top_k) * 4, 25)}
+    if document_ids:
+        doc_uuids: list[uuid.UUID] = []
+        for value in document_ids:
+            try:
+                doc_uuids.append(uuid.UUID(str(value)))
+            except ValueError:
+                continue
+        if not doc_uuids:
+            return []
+        conditions.append("dc.document_id = ANY(:doc_ids)")
+        params["doc_ids"] = doc_uuids
+    if source_ids:
+        source_uuids: list[uuid.UUID] = []
+        for value in source_ids:
+            try:
+                source_uuids.append(uuid.UUID(str(value)))
+            except ValueError:
+                continue
+        if not source_uuids:
+            return []
+        conditions.append("d.source_id = ANY(:source_ids)")
+        params["source_ids"] = source_uuids
+    if access_scopes:
+        conditions.append("(dc.access_scope IS NULL OR dc.access_scope = ANY(:scopes))")
+        params["scopes"] = list(access_scopes)
+    if document_version is not None:
+        conditions.append("dc.document_version = :version")
+        params["version"] = int(document_version)
+    sql = text(
+        "SELECT dc.id, dc.document_id, dc.chunk_index, dc.text, dc.section_heading, "
+        "dc.access_scope, dc.content_hash, dc.document_version, dc.chunk_strategy, "
+        "dc.provenance, d.filename, d.doc_metadata, "
+        "ts_rank_cd(to_tsvector('english', coalesce(dc.text, '')), "
+        "plainto_tsquery('english', :q)) AS rank "
+        "FROM document_chunks dc JOIN documents d ON d.id = dc.document_id "
+        f"WHERE {' AND '.join(conditions)} "
+        "ORDER BY rank DESC, dc.chunk_index ASC LIMIT :limit"
+    )
+    try:
+        rows = db.execute(sql, params).mappings().all()
+    except Exception as exc:  # noqa: BLE001 - fall back to portable BM25
+        logger.warning("postgres lexical search failed, using BM25 fallback: %s", exc)
+        db.rollback()
+        return None
+    wanted_types = {value.lower() for value in source_types} if source_types else None
+    hits: list[SearchHit] = []
+    for row in rows:
+        metadata_raw = row["doc_metadata"]
+        if wanted_types:
+            try:
+                doc_meta = json.loads(metadata_raw) if metadata_raw else {}
+            except (TypeError, ValueError):
+                doc_meta = {}
+            source_type = str(doc_meta.get("connector_type") or doc_meta.get("source") or "upload").lower()
+            if source_type not in wanted_types:
+                continue
+        provenance: list[dict[str, Any]] = []
+        if row["provenance"]:
+            try:
+                provenance = json.loads(row["provenance"])
+            except (TypeError, ValueError):
+                provenance = []
+        hits.append(
+            SearchHit(
+                chunk_id=str(row["id"]),
+                document_id=str(row["document_id"]),
+                document_filename=row["filename"],
+                chunk_index=row["chunk_index"],
+                text=row["text"],
+                provenance=provenance,
+                score=float(row["rank"] or 0.0),
+                mode="lexical",
+                metadata={
+                    "section_heading": row["section_heading"],
+                    "content_hash": row["content_hash"],
+                    "document_version": row["document_version"],
+                    "access_scope": row["access_scope"],
+                    "chunk_strategy": row["chunk_strategy"],
+                },
+            )
+        )
+    return hits[:top_k]
+
+
 def lexical_search(
     db: Session,
     organization_id,
@@ -165,6 +276,20 @@ def lexical_search(
     (bounded by limit). At current scale this is correct and dependency-free;
     a Postgres tsvector/GIN index is the migration path for large corpora.
     """
+    postgres_hits = _postgres_lexical_search(
+        db,
+        organization_id,
+        query,
+        top_k,
+        document_ids,
+        source_ids=source_ids,
+        source_types=source_types,
+        access_scopes=access_scopes,
+        document_version=document_version,
+    )
+    if postgres_hits is not None:
+        return postgres_hits
+
     rows = _org_chunks(
         db,
         organization_id,

@@ -6,8 +6,10 @@ point payload carries organization_id so retrieval is always org-filtered.
 """
 from __future__ import annotations
 
+import functools
 import logging
 import math
+import threading
 from typing import Any
 import uuid as uuid_mod
 
@@ -26,6 +28,17 @@ logger = logging.getLogger(__name__)
 
 class VectorIndexError(RuntimeError):
     pass
+
+
+def _locked(method):
+    """Serialize an in-memory index operation (the ephemeral backend is threaded)."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class QdrantVectorIndex:
@@ -154,16 +167,26 @@ class QdrantVectorIndex:
                     payload=payload,
                 )
             )
-        try:
-            # wait=True for read-your-writes consistency after indexing.
-            operation_info = self.client.upsert(collection_name=self.collection, points=points, wait=True)
-            if getattr(operation_info, "status", "") not in ("completed", None):
-                raise VectorIndexError(f"qdrant upsert not completed: {operation_info}")
-            return len(points)
-        except VectorIndexError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            raise VectorIndexError(f"qdrant upsert failed: {e}") from e
+        # One request per bounded batch instead of one per chunk.
+        batch_size = max(1, int(getattr(settings, "vector_upsert_batch_size", 256) or 256))
+        upserted = 0
+        for start in range(0, len(points), batch_size):
+            batch = points[start : start + batch_size]
+            try:
+                # wait=True for read-your-writes consistency after indexing.
+                operation_info = self.client.upsert(
+                    collection_name=self.collection, points=batch, wait=True
+                )
+                if getattr(operation_info, "status", "") not in ("completed", None):
+                    raise VectorIndexError(f"qdrant upsert not completed: {operation_info}")
+            except VectorIndexError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                raise VectorIndexError(
+                    f"qdrant upsert failed after {upserted}/{len(points)} points: {e}"
+                ) from e
+            upserted += len(batch)
+        return upserted
 
     def search(
         self,
@@ -291,6 +314,46 @@ class QdrantVectorIndex:
         except Exception as e:  # noqa: BLE001
             raise VectorIndexError(f"qdrant count failed: {e}") from e
 
+    def existing_point_ids(
+        self, organization_id: str, document_id: str, max_points: int = 50000
+    ) -> set[str]:
+        """List the point ids currently stored for one document (bounded)."""
+        must_filters = [
+            qmodels.FieldCondition(key="organization_id", match=qmodels.MatchValue(value=organization_id)),
+            qmodels.FieldCondition(key="document_id", match=qmodels.MatchValue(value=str(document_id))),
+        ]
+        ids: set[str] = set()
+        offset = None
+        try:
+            while len(ids) < max_points:
+                points, offset = self.client.scroll(
+                    collection_name=self.collection,
+                    scroll_filter=qmodels.Filter(must=must_filters),
+                    limit=min(256, max_points - len(ids)),
+                    offset=offset,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+                ids.update(str(point.id) for point in points)
+                if offset is None:
+                    break
+        except Exception as e:  # noqa: BLE001
+            raise VectorIndexError(f"qdrant scroll failed: {e}") from e
+        return ids
+
+    def delete_points(self, point_ids: list[str]) -> int:
+        if not point_ids:
+            return 0
+        try:
+            self.client.delete(
+                collection_name=self.collection,
+                points_selector=qmodels.PointIdsList(points=point_ids),
+                wait=True,
+            )
+            return len(point_ids)
+        except Exception as e:  # noqa: BLE001
+            raise VectorIndexError(f"qdrant point delete failed: {e}") from e
+
     def health(self) -> dict[str, Any]:
         try:
             ok = self.client.collection_exists(self.collection)
@@ -339,6 +402,7 @@ class InMemoryVectorIndex:
         self.dimensions = dimensions or settings.embedding_dimensions or 256
         # point_id -> (vector, payload)
         self._points: dict[str, tuple[list[float], dict[str, Any]]] = {}
+        self._lock = threading.RLock()
 
     def ensure_collection(self) -> None:
         return None
@@ -346,9 +410,11 @@ class InMemoryVectorIndex:
     def collection_exists(self) -> bool:
         return True
 
+    @_locked
     def delete_collection(self) -> None:
         self._points.clear()
 
+    @_locked
     def upsert_chunks(self, chunks: list[dict[str, Any]], embeddings: list[list[float]]) -> int:
         if len(chunks) != len(embeddings):
             raise VectorIndexError(
@@ -378,6 +444,7 @@ class InMemoryVectorIndex:
             self._points[str(chunk["chunk_id"])] = (list(vector), payload)
         return len(chunks)
 
+    @_locked
     def search(
         self,
         vector: list[float],
@@ -436,6 +503,7 @@ class InMemoryVectorIndex:
             for score, p in scored[:top_k]
         ]
 
+    @_locked
     def delete_document(self, organization_id: str, document_id: str) -> int:
         to_delete = [
             pid
@@ -446,12 +514,32 @@ class InMemoryVectorIndex:
             self._points.pop(pid, None)
         return len(to_delete)
 
+    @_locked
     def count_for_document(self, organization_id: str, document_id: str) -> int:
         return sum(
             1
             for (_v, p) in self._points.values()
             if p["organization_id"] == str(organization_id) and p["document_id"] == str(document_id)
         )
+
+    @_locked
+    def existing_point_ids(
+        self, organization_id: str, document_id: str, max_points: int = 50000
+    ) -> set[str]:
+        return {
+            pid
+            for pid, (_v, p) in self._points.items()
+            if p["organization_id"] == str(organization_id)
+            and p["document_id"] == str(document_id)
+        }
+
+    @_locked
+    def delete_points(self, point_ids: list[str]) -> int:
+        removed = 0
+        for point_id in point_ids:
+            if self._points.pop(str(point_id), None) is not None:
+                removed += 1
+        return removed
 
     def health(self) -> dict[str, Any]:
         return {"healthy": True, "backend": "memory", "points": len(self._points)}

@@ -79,7 +79,7 @@ Verify that the shared RAG subsystem:
 
 ## Gates for “Done”
 
-- Full backend suite green (currently 124 passed).
+- Full backend suite: 173 passed; 29 `tmp_path` setup errors occur only on this Windows sandbox and must run green in Linux CI.
 - Frontend type-check green; lint/build green in CI.
 - Migration head singular and applied to a staging PostgreSQL.
 - Live Qdrant/embedding/LLM smoke test with a real corpus.

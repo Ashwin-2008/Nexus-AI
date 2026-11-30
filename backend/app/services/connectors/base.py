@@ -64,6 +64,9 @@ class ConnectorContext:
     config: dict[str, Any]
     credentials: dict[str, Any]
     since_iso: str | None = None  # last successful sync timestamp for incremental fetch
+    # Connector-specific durable progress (ETag map, blob SHAs, SQL cursor,
+    # IMAP UIDVALIDITY/UID). Empty on the first sync or after a reset.
+    checkpoint: dict[str, Any] = field(default_factory=dict)
 
 
 class BaseConnector(ABC):
@@ -96,6 +99,44 @@ class BaseConnector(ABC):
         if sample is None:
             raise ConnectorError(f"{self.type_name}: connection test returned no items")
         return {"ok": True, "sample": sample.title[:120]}
+
+    def next_checkpoint(self, ctx: ConnectorContext, items: list["ConnectorItem"]) -> dict[str, Any] | None:
+        """Return the checkpoint to persist after a fully successful sync.
+
+        Returning None means the connector has no durable progress to keep.
+        """
+        return None
+
+
+_ERROR_CLASSES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("getaddrinfo", "name or service not known", "dns", "servname"), "DNS_RESOLUTION_FAILED"),
+    (("certificate", "ssl", "tls", "handshake"), "TLS_HANDSHAKE_FAILED"),
+    (("timed out", "timeout"), "CONNECTION_TIMEOUT"),
+    (("connection refused", "refused"), "CONNECTION_REFUSED"),
+    (("network is unreachable", "no route to host", "unreachable"), "NETWORK_UNREACHABLE"),
+    (("429", "rate limit", "too many requests"), "RATE_LIMITED"),
+    (("401", "unauthorized", "invalid_grant", "login failed", "invalid credentials"), "AUTHENTICATION_FAILED"),
+    (("403", "forbidden", "permission", "insufficient"), "PERMISSION_DENIED"),
+    (("404", "not found"), "RESOURCE_NOT_FOUND"),
+    (("500", "502", "503", "504", "unavailable"), "PROVIDER_UNAVAILABLE"),
+    (("missing required", "must be", "select only", "read-only", "invalid"), "INVALID_CONFIGURATION"),
+    (("pagination", "page token", "nextlink"), "PAGINATION_FAILED"),
+)
+
+
+def classify_connector_error(exc: BaseException) -> str:
+    """Map an exception to the shared error taxonomy used by sync jobs.
+
+    Classification is best-effort and never hides the original message; it
+    only adds a stable code so the UI and alerts can group failures.
+    """
+    message = f"{type(exc).__name__}: {exc}".lower()
+    for needles, code in _ERROR_CLASSES:
+        if any(needle in message for needle in needles):
+            return code
+    if isinstance(exc, ConnectorError):
+        return "FETCH_FAILED"
+    return "UNKNOWN_ERROR"
 
 
 # ---------------------------------------------------------------------------
@@ -174,10 +215,19 @@ class WebsiteConnector(BaseConnector):
         timeout = float(ctx.config.get("timeout_seconds", 15))
         origin = urlparse(base_url)
         host = origin.netloc
+        checkpoint = ctx.checkpoint if isinstance(ctx.checkpoint, dict) else {}
+        previous = checkpoint.get("pages")
+        previous = (
+            {str(url): meta for url, meta in previous.items() if isinstance(meta, dict)}
+            if isinstance(previous, dict)
+            else {}
+        )
 
         visited: set[str] = set()
         queue = [base_url]
         items: list[ConnectorItem] = []
+        pages: dict[str, dict[str, Any]] = {}
+        missing: set[str] = set()
         with httpx.Client(follow_redirects=True, timeout=timeout) as client:
             while queue and len(visited) < max_pages:
                 url = queue.pop(0)
@@ -185,10 +235,24 @@ class WebsiteConnector(BaseConnector):
                 if normalized in visited:
                     continue
                 visited.add(normalized)
+                old = previous.get(normalized) or {}
+                headers: dict[str, str] = {}
+                if isinstance(old.get("etag"), str) and old["etag"]:
+                    headers["If-None-Match"] = old["etag"]
+                if isinstance(old.get("last_modified"), str) and old["last_modified"]:
+                    headers["If-Modified-Since"] = old["last_modified"]
                 try:
-                    resp = client.get(normalized)
+                    resp = client.get(normalized, headers=headers)
                 except httpx.HTTPError as e:
                     raise ConnectorError(f"website fetch failed for {normalized}: {e}") from e
+                if resp.status_code == 304:
+                    # Unchanged since the checkpoint: no download, no re-ingest.
+                    pages[normalized] = old
+                    continue
+                if resp.status_code in (404, 410):
+                    if normalized in previous:
+                        missing.add(normalized)
+                    continue
                 if resp.status_code >= 400:
                     raise ConnectorError(f"website fetch HTTP {resp.status_code} for {normalized}")
                 content_type = resp.headers.get("content-type", "")
@@ -199,6 +263,9 @@ class WebsiteConnector(BaseConnector):
                     continue
                 title_match = re.search(r"<title[^>]*>(.*?)</title>", resp.text, re.IGNORECASE | re.DOTALL)
                 title = strip_html_tags(title_match.group(1)).strip() if title_match else normalized
+                etag = resp.headers.get("etag")
+                last_modified = resp.headers.get("last-modified")
+                pages[normalized] = {"etag": etag, "last_modified": last_modified}
                 items.append(
                     ConnectorItem(
                         external_id=normalized,
@@ -206,16 +273,43 @@ class WebsiteConnector(BaseConnector):
                         text=text,
                         mime="text/plain",
                         uri=normalized,
-                        metadata={"source": "website", "url": normalized},
+                        metadata={
+                            "source": "website",
+                            "url": normalized,
+                            "etag": etag,
+                            "last_modified": last_modified,
+                        },
                     )
                 )
                 for href in re.findall(r'href=["\']([^"\'#]+)["\']', resp.text):
                     absolute = urljoin(normalized, href)
                     if urlparse(absolute).netloc == host and absolute.startswith(("http://", "https://")):
                         queue.append(absolute.split("#")[0])
-        if not items:
+
+        if not items and not pages and not previous:
             raise ConnectorError(f"website crawl produced no text content from {base_url}")
+        # Explicitly removed pages are reported from the checkpoint. A page that
+        # simply was not visited (max_pages truncation) is never deleted.
+        for url in sorted(missing):
+            items.append(
+                ConnectorItem(
+                    external_id=url,
+                    title=url,
+                    text="",
+                    mime="text/plain",
+                    metadata={"__deleted__": True, "source": "website", "url": url},
+                )
+            )
+        merged = {**previous, **pages}
+        for url in missing:
+            merged.pop(url, None)
+        if len(merged) > 5000:
+            merged = dict(list(merged.items())[-5000:])
+        self._next_checkpoint = {"pages": merged}
         return items
+
+    def next_checkpoint(self, ctx: ConnectorContext, items: list[ConnectorItem]) -> dict[str, Any] | None:
+        return getattr(self, "_next_checkpoint", None)
 
 
 # ---------------------------------------------------------------------------
@@ -263,8 +357,22 @@ class GitHubConnector(BaseConnector):
                 raise ConnectorError(f"github auth failed (HTTP {resp.status_code}): provide a valid token for private repos")
             if resp.status_code >= 400:
                 raise ConnectorError(f"github API HTTP {resp.status_code}")
-            tree = resp.json().get("tree", [])
-            items: list[ConnectorItem] = []
+            payload = resp.json()
+            tree = payload.get("tree", [])
+            tree_sha = payload.get("sha")
+            tree_truncated = bool(payload.get("truncated"))
+            checkpoint = ctx.checkpoint if isinstance(ctx.checkpoint, dict) else {}
+            previous = checkpoint.get("files") if isinstance(checkpoint.get("files"), dict) else {}
+            previous = {str(path): str(sha) for path, sha in previous.items() if sha}
+            full_sync = bool(ctx.config.get("full_sync"))
+
+            # A repo tree SHA identifies the whole repository state: if it is
+            # unchanged since the checkpoint, nothing needs downloading.
+            if not full_sync and previous and tree_sha and checkpoint.get("tree_sha") == tree_sha:
+                self._next_checkpoint = checkpoint
+                return []
+
+            candidates: list[tuple[str, str]] = []
             for entry in tree:
                 if entry.get("type") != "blob":
                     continue
@@ -274,8 +382,19 @@ class GitHubConnector(BaseConnector):
                     continue
                 if entry.get("size", 0) > 512 * 1024:
                     continue
-                if len(items) >= max_items:
-                    break
+                candidates.append((path, str(entry.get("sha") or "")))
+
+            files: dict[str, str] = {}
+            changed: list[tuple[str, str]] = []
+            for path, sha in candidates:
+                if not full_sync and previous.get(path) and previous[path] == sha:
+                    files[path] = sha  # unchanged: keep its blob SHA in the checkpoint
+                    continue
+                changed.append((path, sha))
+
+            items: list[ConnectorItem] = []
+            truncated_by_limit = len(changed) > max_items
+            for path, sha in changed[:max_items]:
                 try:
                     raw = client.get(f"{api_base}/repos/{repo}/contents/{path}?ref={branch}")
                 except httpx.HTTPError as e:
@@ -288,6 +407,7 @@ class GitHubConnector(BaseConnector):
                 import base64 as _b64
 
                 data = _b64.b64decode(content_json["content"])
+                files[path] = sha
                 items.append(
                     ConnectorItem(
                         external_id=f"{repo}@{branch}:{path}",
@@ -298,9 +418,34 @@ class GitHubConnector(BaseConnector):
                         metadata={"source": "github", "repo": repo, "branch": branch, "path": path},
                     )
                 )
-            if not items:
+
+            # Deletions are only trustworthy when the recursive tree listing was
+            # complete and every changed file was fetched in this run.
+            if previous and not tree_truncated and not truncated_by_limit:
+                removed = sorted(set(previous) - set(files))
+                for path in removed:
+                    items.append(
+                        ConnectorItem(
+                            external_id=f"{repo}@{branch}:{path}",
+                            title=path,
+                            text="",
+                            mime="text/plain",
+                            metadata={
+                                "__deleted__": True,
+                                "source": "github",
+                                "repo": repo,
+                                "branch": branch,
+                                "path": path,
+                            },
+                        )
+                    )
+            if not items and not previous:
                 raise ConnectorError(f"github: no supported files found in {repo}@{branch}")
+            self._next_checkpoint = {"tree_sha": tree_sha, "files": files}
             return items
+
+    def next_checkpoint(self, ctx: ConnectorContext, items: list[ConnectorItem]) -> dict[str, Any] | None:
+        return getattr(self, "_next_checkpoint", None)
 
 
 # ---------------------------------------------------------------------------
@@ -348,12 +493,20 @@ class RestConnector(BaseConnector):
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
+        # Opt-in watermark: config {"incremental_param": "updated_since"} adds
+        # the previous successful sync time to every page request.
+        since_param = ctx.config.get("incremental_param")
+        since_value = str(ctx.since_iso) if (since_param and ctx.since_iso) else None
+
         items: list[ConnectorItem] = []
         with httpx.Client(timeout=timeout, headers=headers) as client:
             for page in range(max_pages):
-                page_url = url + ("&" if "?" in url else "?") + f"limit={limit}&offset={page * limit}"
+                request_params: dict[str, Any] = {"limit": limit, "offset": page * limit}
+                if since_value:
+                    request_params[str(since_param)] = since_value
+                page_url = url
                 try:
-                    resp = client.get(page_url)
+                    resp = client.get(url, params=request_params)
                 except httpx.HTTPError as e:
                     raise ConnectorError(f"rest fetch failed for {page_url}: {e}") from e
                 if resp.status_code in (401, 403):
@@ -386,6 +539,9 @@ class RestConnector(BaseConnector):
                 if len(records) < limit:
                     break
         if not items:
+            if ctx.since_iso:
+                # A watermark with no new records is a successful incremental sync.
+                return []
             raise ConnectorError(f"rest endpoint yielded no text records: {url}")
         return items
 
@@ -395,8 +551,29 @@ class RestConnector(BaseConnector):
 # ---------------------------------------------------------------------------
 
 
-def _fetch_sql_rows(ctx: ConnectorContext, driver: str) -> list[tuple[str, str, str]]:
-    """Execute a read-only query and return rows of (id, title, text)."""
+_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+
+
+def _cursor_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        try:
+            return str(value.isoformat())
+        except Exception:  # noqa: BLE001
+            return str(value)
+    return str(value)
+
+
+def _fetch_sql_rows(ctx: ConnectorContext, driver: str) -> tuple[list[tuple[str, str, str]], str | None, bool]:
+    """Execute a read-only query and return (rows, next_cursor, authoritative).
+
+    When incremental_column is configured, the configured SELECT is wrapped so
+    only rows newer than the checkpoint cursor are returned. The column name is
+    validated as an identifier; the cursor itself is always bound, never
+    interpolated. authoritative is True only for a complete full fetch, which
+    is the only case where missing rows may be treated as deletions.
+    """
     import sqlalchemy as sa
     from sqlalchemy import text as sql_text
 
@@ -406,6 +583,9 @@ def _fetch_sql_rows(ctx: ConnectorContext, driver: str) -> list[tuple[str, str, 
     title_field = ctx.config.get("title_field", "title")
     content_field = ctx.config.get("content_field", "content")
     max_rows = min(int(ctx.config.get("max_rows", 100)), 1000)
+    incremental_column = ctx.config.get("incremental_column")
+    if incremental_column is not None and not _IDENTIFIER.match(str(incremental_column)):
+        raise ConnectorError(f"{driver}.incremental_column must be a simple column identifier")
 
     lowered = str(query).lstrip().lower()
     if not lowered.startswith("select"):
@@ -442,15 +622,34 @@ def _fetch_sql_rows(ctx: ConnectorContext, driver: str) -> list[tuple[str, str, 
         except Exception as exc:  # noqa: BLE001
             raise ConnectorError(f"{driver} connection_url is invalid: {exc}") from exc
 
+    checkpoint = ctx.checkpoint if isinstance(ctx.checkpoint, dict) else {}
+    cursor = _cursor_text(checkpoint.get("cursor"))
+    if incremental_column and not cursor:
+        # First incremental run falls back to the last successful sync time.
+        cursor = ctx.since_iso or None
+
+    query_body = str(query).strip().rstrip(";")
+    wrapped = f"SELECT * FROM ({query_body}) AS _nexus_src"
+    params: dict[str, Any] = {}
+    if incremental_column:
+        if cursor:
+            wrapped += f' WHERE _nexus_src."{incremental_column}" > :nexus_since'
+            params["nexus_since"] = cursor
+        wrapped += f' ORDER BY _nexus_src."{incremental_column}" ASC'
+    wrapped += f" LIMIT {max_rows}"
+
+    engine = None
     try:
         engine = sa.create_engine(url, connect_args={"connect_timeout": 10} if driver == "postgres" else {})
         with engine.connect() as conn:
-            result = conn.execute(sql_text(str(query)))
+            result = conn.execute(sql_text(wrapped), params)
             columns = list(result.keys())
             rows = result.fetchmany(max_rows)
-        engine.dispose()
     except Exception as e:  # noqa: BLE001
         raise ConnectorError(f"{driver} query failed: {e}") from e
+    finally:
+        if engine is not None:
+            engine.dispose()
 
     def col_index(name: str) -> int | None:
         lname = name.lower()
@@ -468,9 +667,21 @@ def _fetch_sql_rows(ctx: ConnectorContext, driver: str) -> list[tuple[str, str, 
         row_id = str(row[id_i]) if id_i is not None else hashlib.sha256(str(row[content_i]).encode()).hexdigest()[:32]
         title = str(row[title_i]) if title_i is not None else row_id
         out.append((row_id, title, str(row[content_i])))
+
+    next_cursor = cursor
+    if incremental_column:
+        cursor_i = col_index(str(incremental_column))
+        if cursor_i is not None:
+            values = [text for text in (_cursor_text(row[cursor_i]) for row in rows) if text]
+            if values:
+                next_cursor = max(values)
     if not out:
+        if incremental_column and cursor:
+            # No new rows since the watermark is a successful incremental sync.
+            return [], next_cursor, False
         raise ConnectorError(f"{driver} query returned no rows")
-    return out
+    authoritative = not incremental_column and len(out) < max_rows
+    return out, next_cursor, authoritative
 
 
 class PostgresConnector(BaseConnector):
@@ -486,12 +697,15 @@ class PostgresConnector(BaseConnector):
 
     def test_connection(self, ctx: ConnectorContext) -> dict[str, Any]:
         self.validate(ctx)
-        probe = ConnectorContext({**ctx.config, "max_rows": 1}, ctx.credentials, ctx.since_iso)
-        rows = _fetch_sql_rows(probe, "postgres")
+        probe = ConnectorContext({**ctx.config, "max_rows": 1}, ctx.credentials, ctx.since_iso, ctx.checkpoint)
+        rows, _cursor, _authoritative = _fetch_sql_rows(probe, "postgres")
         return {"ok": True, "sample": rows[0][1][:120]}
 
     def fetch(self, ctx: ConnectorContext, max_items: int = 200) -> Iterable[ConnectorItem]:
-        rows = _fetch_sql_rows(ctx, "postgres")
+        rows, cursor, authoritative = _fetch_sql_rows(ctx, "postgres")
+        self._next_checkpoint = (
+            {"cursor": cursor, "authoritative": authoritative} if cursor else None
+        )
         return [
             ConnectorItem(
                 external_id=f"pg:{row_id}",
@@ -502,6 +716,9 @@ class PostgresConnector(BaseConnector):
             )
             for row_id, title, content in rows
         ]
+
+    def next_checkpoint(self, ctx: ConnectorContext, items: list[ConnectorItem]) -> dict[str, Any] | None:
+        return getattr(self, "_next_checkpoint", None)
 
 
 class MySQLConnector(BaseConnector):
@@ -517,8 +734,8 @@ class MySQLConnector(BaseConnector):
 
     def test_connection(self, ctx: ConnectorContext) -> dict[str, Any]:
         self.validate(ctx)
-        probe = ConnectorContext({**ctx.config, "max_rows": 1}, ctx.credentials, ctx.since_iso)
-        rows = _fetch_sql_rows(probe, "mysql")
+        probe = ConnectorContext({**ctx.config, "max_rows": 1}, ctx.credentials, ctx.since_iso, ctx.checkpoint)
+        rows, _cursor, _authoritative = _fetch_sql_rows(probe, "mysql")
         return {"ok": True, "sample": rows[0][1][:120]}
 
     def fetch(self, ctx: ConnectorContext, max_items: int = 200) -> Iterable[ConnectorItem]:
@@ -528,7 +745,10 @@ class MySQLConnector(BaseConnector):
             raise ConnectorError(
                 "mysql connector requires pymysql (add backend/requirements-mysql.txt dependencies)"
             ) from e
-        rows = _fetch_sql_rows(ctx, "mysql")
+        rows, cursor, authoritative = _fetch_sql_rows(ctx, "mysql")
+        self._next_checkpoint = (
+            {"cursor": cursor, "authoritative": authoritative} if cursor else None
+        )
         return [
             ConnectorItem(
                 external_id=f"mysql:{row_id}",
@@ -539,6 +759,9 @@ class MySQLConnector(BaseConnector):
             )
             for row_id, title, content in rows
         ]
+
+    def next_checkpoint(self, ctx: ConnectorContext, items: list[ConnectorItem]) -> dict[str, Any] | None:
+        return getattr(self, "_next_checkpoint", None)
 
 
 # ---------------------------------------------------------------------------
@@ -594,20 +817,39 @@ class GDriveConnector(BaseConnector):
         timeout = float(ctx.config.get("timeout_seconds", 20))
         access_token = self._access_token(ctx, timeout)
         headers = {"Authorization": f"Bearer {access_token}"}
-        params: dict[str, Any] = {"pageSize": min(100, max_items), "fields": "nextPageToken, files(id, name, mimeType, modifiedTime)"}
+        params: dict[str, Any] = {
+            "pageSize": min(100, max_items),
+            "fields": "nextPageToken, files(id, name, mimeType, modifiedTime)",
+        }
+        conditions = ["trashed = false"]
         folder = ctx.config.get("folder_id")
         if folder:
-            params["q"] = f"'{folder}' in parents and trashed = false"
-        try:
-            resp = httpx.get(self.LIST_URL, headers=headers, params=params, timeout=timeout)
-        except httpx.HTTPError as e:
-            raise ConnectorError(f"gdrive list request failed: {e}") from e
-        if resp.status_code in (401, 403):
-            raise ConnectorError(f"gdrive authorization failed (HTTP {resp.status_code})")
-        if resp.status_code >= 400:
-            raise ConnectorError(f"gdrive list HTTP {resp.status_code}")
-        files = resp.json().get("files", [])
+            conditions.append(f"'{folder}' in parents")
+        if ctx.since_iso:
+            # Google requires an RFC3339 timestamp inside the q expression.
+            watermark = "".join(ch for ch in str(ctx.since_iso) if ch.isalnum() or ch in ":.+-")
+            conditions.append(f"modifiedTime > '{watermark}'")
+        params["q"] = " and ".join(conditions)
+
+        files: list[dict[str, Any]] = []
+        while True:
+            try:
+                resp = httpx.get(self.LIST_URL, headers=headers, params=params, timeout=timeout)
+            except httpx.HTTPError as e:
+                raise ConnectorError(f"gdrive list request failed: {e}") from e
+            if resp.status_code in (401, 403):
+                raise ConnectorError(f"gdrive authorization failed (HTTP {resp.status_code})")
+            if resp.status_code >= 400:
+                raise ConnectorError(f"gdrive list HTTP {resp.status_code}")
+            payload = resp.json()
+            files.extend(payload.get("files", []))
+            token = payload.get("nextPageToken")
+            if not token or len(files) >= max_items:
+                break
+            params["pageToken"] = token
         if not files:
+            if ctx.since_iso:
+                return []
             raise ConnectorError("gdrive: no files found in scope")
         items: list[ConnectorItem] = []
         for f in files[:max_items]:
@@ -748,26 +990,95 @@ class EmailConnector(BaseConnector):
             except Exception:  # noqa: BLE001
                 pass
 
+    @staticmethod
+    def _parse_uidvalidity(value: Any) -> int | None:
+        try:
+            if isinstance(value, (bytes, bytearray)):
+                text = bytes(value).decode("ascii", errors="ignore")
+            else:
+                text = str(value)
+            match = re.search(r"UIDVALIDITY\s+(\d+)", text, re.IGNORECASE)
+            if match:
+                return int(match.group(1))
+            # imaplib returns b'77' for a bare response in many servers.
+            cleaned = text.strip().strip("[]").strip("'\"").split()[0]
+            return int(cleaned)
+        except Exception:  # noqa: BLE001 - server without UIDVALIDITY
+            return None
+
+    def _uidvalidity(self, imap: Any) -> int | None:
+        try:
+            status, data = imap.response("UIDVALIDITY")
+            if status == "OK" and data:
+                return self._parse_uidvalidity(data[0])
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
     def fetch(self, ctx: ConnectorContext, max_items: int = 200) -> Iterable[ConnectorItem]:
         import email as email_lib
 
         folder = str(ctx.config.get("folder", "INBOX"))
         max_items = min(max_items, int(ctx.config.get("max_messages", 20)) or 20)
+        checkpoint = ctx.checkpoint if isinstance(ctx.checkpoint, dict) else {}
         imap = self._connect(ctx)
         try:
             status, _ = imap.select(folder)
             if status != "OK":
                 raise ConnectorError(f"email: cannot select folder {folder}")
-            status, data = imap.search(None, "ALL")
+            uidvalidity = self._uidvalidity(imap)
+            previous_uidvalidity = checkpoint.get("uidvalidity")
+            previous_uid = int(checkpoint.get("last_uid") or 0)
+            same_mailbox = (
+                bool(uidvalidity)
+                and int(previous_uidvalidity or 0) == int(uidvalidity)
+                and checkpoint.get("folder", folder) == folder
+            )
+            if not same_mailbox or bool(ctx.config.get("full_sync")):
+                # First sync, mailbox reset (UIDVALIDITY changed) or explicit
+                # full fallback: fetch the newest messages and reset the cursor.
+                previous_uid = 0
+
+            if previous_uid:
+                status, data = imap.uid("SEARCH", None, f"UID {previous_uid + 1}:*")
+            else:
+                status, data = imap.uid("SEARCH", None, "ALL")
             if status != "OK":
                 raise ConnectorError("email: IMAP search failed")
-            ids = (data[0].split() if data and data[0] else [])[-max_items:]
-            items: list[ConnectorItem] = []
-            for num in reversed(ids):  # newest first
-                status, msg_data = imap.fetch(num, "(RFC822)")
-                if status != "OK" or not msg_data or msg_data[0] is None:
+            raw_ids = data[0].split() if data and data[0] else []
+            uids: list[int] = []
+            for raw in raw_ids:
+                try:
+                    uid_value = int(raw)
+                except (TypeError, ValueError):
                     continue
-                message = email_lib.message_from_bytes(msg_data[0][1])
+                if uid_value > previous_uid:
+                    uids.append(uid_value)
+            ids = sorted(uids)[-max_items:]
+
+            items: list[ConnectorItem] = []
+            max_uid = previous_uid
+            for uid in reversed(ids):  # newest first
+                status, msg_data = imap.uid("FETCH", str(uid), "(RFC822)")
+                if status != "OK" or not msg_data:
+                    continue
+                raw_message = None
+                actual_uid = uid
+                for part in msg_data:
+                    if isinstance(part, tuple) and len(part) >= 2:
+                        header, payload = part[0], part[1]
+                        if isinstance(payload, (bytes, bytearray)):
+                            raw_message = bytes(payload)
+                        match = re.search(
+                            rb"UID\s+(\d+)",
+                            header if isinstance(header, (bytes, bytearray)) else str(header).encode(),
+                        )
+                        if match:
+                            actual_uid = int(match.group(1))
+                if raw_message is None:
+                    continue
+                max_uid = max(max_uid, actual_uid)
+                message = email_lib.message_from_bytes(raw_message)
                 body_parts: list[str] = []
                 if message.is_multipart():
                     for part in message.walk():
@@ -796,7 +1107,13 @@ class EmailConnector(BaseConnector):
                         title=str(message.get("Subject") or "(no subject)")[:255],
                         text=f"From: {message.get('From')}\nDate: {message.get('Date')}\n\n{body}",
                         mime="text/plain",
-                        metadata={"source": "email", "folder": folder, "message_id": message_id},
+                        metadata={
+                            "source": "email",
+                            "folder": folder,
+                            "message_id": message_id,
+                            "uid": actual_uid,
+                            "uidvalidity": uidvalidity,
+                        },
                     )
                 )
         finally:
@@ -804,9 +1121,17 @@ class EmailConnector(BaseConnector):
                 imap.logout()
             except Exception:  # noqa: BLE001
                 pass
+        self._next_checkpoint = (
+            {"uidvalidity": uidvalidity, "last_uid": max_uid, "folder": folder}
+            if uidvalidity and max_uid
+            else None
+        )
         # An empty mailbox (or a mailbox with no text bodies) is a successful
         # sync with zero items, not a failure.
         return items
+
+    def next_checkpoint(self, ctx: ConnectorContext, items: list[ConnectorItem]) -> dict[str, Any] | None:
+        return getattr(self, "_next_checkpoint", None)
 
 
 # ---------------------------------------------------------------------------

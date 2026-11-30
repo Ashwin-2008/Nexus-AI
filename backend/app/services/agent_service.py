@@ -7,7 +7,8 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.agents.registry import route_request
+from app.agents.planner import refine_plan
+from app.agents.registry import get_agent, route_request
 from app.core.config import settings
 from app.models.agent import AgentExecution, AgentExecutionEvent, AgentExecutionStep
 from app.models.connector import DataSource
@@ -69,13 +70,36 @@ def _record_generated_report(
         existing.error = None
 
 
+def _steps_from_ids(agent_ids: list[str]) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    for agent_id in agent_ids:
+        try:
+            agent = get_agent(agent_id)
+        except KeyError:
+            continue
+        steps.append(
+            {
+                "key": agent.agent_id,
+                "agent_id": agent.agent_id,
+                "description": agent.description,
+                "dependencies": [step["key"] for step in steps],
+            }
+        )
+    return steps
+
+
 def _plan(request: str, source_id: str | None, sql: str | None, source_ids: list[str] | None = None) -> dict[str, Any]:
+    steps = route_request(request, bool(sql), bool(source_id))
+    refined = refine_plan(request, steps)
+    if refined:
+        # The LLM may only reorder/drop agents the deterministic planner allowed.
+        steps = _steps_from_ids(refined)
     return {
         "agent": "supervisor",
         "source_id": source_id,
         "source_ids": source_ids or ([source_id] if source_id else []),
         "sql": sql,
-        "steps": route_request(request, bool(sql), bool(source_id)),
+        "steps": steps,
     }
 
 

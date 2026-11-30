@@ -92,7 +92,7 @@ FastAPI  app/main.py
         |
         +--> LLM provider            --> OpenAI-compatible endpoint
 
-Celery worker (Dockerfile.worker): queues ingestion, agents, default
+Celery worker (Dockerfile.worker): queues ingestion, connectors, agents, default
 ```
 
 **Backend layering.** `app/api/v1/*` contains thin routers (validation, auth, HTTP
@@ -456,6 +456,7 @@ that config module.
 | Storage | `STORAGE_BACKEND`, `STORAGE_ROOT`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET`, `MINIO_*` | `auto` picks Supabase when configured, then MinIO, then local disk |
 | Vector | `VECTOR_INDEX_BACKEND`, `QDRANT_URL`, `QDRANT_API_KEY`, `QDRANT_COLLECTION` | `memory` is for tests only |
 | Embeddings | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_BATCH_SIZE` | `hashing` is deterministic and non-semantic; real paraphrase search needs `openai_compatible` or `local` |
+| Ingestion throughput | `CONNECTOR_INGEST_CONCURRENCY`, `EMBEDDING_MAX_CONCURRENCY`, `VECTOR_UPSERT_BATCH_SIZE`, `RAG_EMBEDDING_CACHE_SIZE` | defaults 4/2/256/2048; parallel ingestion needs PostgreSQL; see `docs/INGESTION_PERFORMANCE.md` |
 | Generation | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `LLM_MODEL`, `LLM_PROVIDER` | any OpenAI-compatible endpoint |
 | Chunking | `CHUNK_SIZE`, `CHUNK_OVERLAP`, `RAG_CHUNK_STRATEGY`, `RAG_PARENT_CHUNK_SIZE`, `RAG_CHILD_CHUNK_SIZE` | `recursive`, `token`, `sentence`, `semantic`, `parent_child` |
 | Retrieval | `RAG_RETRIEVAL_MODE`, `RAG_FINAL_TOP_K`, `RAG_RERANKER`, `RAG_QUERY_REWRITE`, `RAG_MULTI_QUERY`, `RAG_VERIFICATION`, `LLM_VERIFICATION` | defaults: hybrid, 8, `auto`, verification on; `auto` uses the LLM only when configured |
@@ -551,7 +552,8 @@ Product endpoints used by the UI:
   console, and restart the API after changing the variable.
 - **Uploads stay `pending`** - the API falls back to in-process processing when no
   Celery worker answers. If jobs still stall, check the API log and either set
-  `INGESTION_USE_CELERY=false` or start the worker with `-Q ingestion,agents,default`.
+  `INGESTION_USE_CELERY=false` or start the worker with
+  `-Q ingestion,connectors,agents,default`.
 - **Email connector reports `AUTHENTICATIONFAILED`** - Gmail and Google Workspace do
   not accept a normal account password over IMAP. Enable 2-Step Verification, create an
   App Password at <https://myaccount.google.com/apppasswords>, and use that 16-character

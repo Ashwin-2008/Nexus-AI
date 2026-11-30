@@ -1,4 +1,4 @@
-﻿"""Celery worker application and task registration."""
+"""Celery worker application and task registration."""
 from __future__ import annotations
 
 import os
@@ -24,10 +24,28 @@ def _make_app():
         task_default_queue="default",
         task_acks_late=True,
         worker_prefetch_multiplier=1,
+        # Separate queues so a slow connector sync cannot starve document
+        # ingestion (and vice versa). One worker consumes all three; scale by
+        # adding workers with -Q. The worker image lists every queue.
         task_routes={
-            "app.worker.tasks.*": {"queue": "ingestion"},
+            "app.worker.tasks.process_document": {"queue": "ingestion"},
+            "app.worker.tasks.sync_connector": {"queue": "connectors"},
+            "app.worker.tasks.run_agent_execution": {"queue": "agents"},
+            "app.worker.tasks.reconcile_index": {"queue": "ingestion"},
         },
     )
+    try:
+        reconcile_interval = int(os.getenv("INDEX_RECONCILE_INTERVAL_SECONDS", "0") or 0)
+    except ValueError:
+        reconcile_interval = 0
+    if reconcile_interval > 0:
+        # Opt-in periodic repair; run a celery beat process to activate it.
+        app.conf.beat_schedule = {
+            "reconcile-index": {
+                "task": "app.worker.tasks.reconcile_index",
+                "schedule": float(reconcile_interval),
+            }
+        }
     if broker.startswith("rediss://"):
         # Managed Redis endpoints (e.g. Upstash) use TLS. Celery requires the
         # SSL parameters to be given explicitly for rediss:// URLs; Upstash

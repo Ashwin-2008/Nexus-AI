@@ -5,6 +5,7 @@ from app.services.connectors.base import (
     ConnectorContext,
     ConnectorError,
     ConnectorItem,
+    classify_connector_error,
     get_connector,
     parse_config,
 )
@@ -15,6 +16,7 @@ __all__ = [
     "ConnectorContext",
     "ConnectorError",
     "ConnectorItem",
+    "classify_connector_error",
     "get_connector",
     "parse_config",
 ]

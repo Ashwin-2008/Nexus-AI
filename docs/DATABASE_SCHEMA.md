@@ -1,4 +1,4 @@
-﻿# Database Schema
+# Database Schema
 
 Last updated: 2026-11-21 (RAG metadata migration 0014 added)
 
@@ -49,6 +49,11 @@ Last updated: 2026-11-21 (RAG metadata migration 0014 added)
 - **document_versions**: id, document_id FK CASCADE, organization_id FK CASCADE, version, content_hash, chunk_count, chunk_strategy, embedding_provider/model/dimensions, status, detail JSON text, created_at; unique `(document_id, version)`; indexes on document/organization/status.
 - **rag_query_logs**: id, organization_id, user_id, conversation_id, trace_id, query, mode, filters JSON, retrieved/reranked/citation counts, answer_mode, verification_status, retrieval/generation/total latency, detail, created_at; indexes on organization/user/conversation/trace.
 - **rag_evaluation_runs**: id, organization_id, user_id, name, dataset_name, status, item_count, metrics JSON, detail JSON, error, created_at, finished_at; indexes on organization/user/status.
+
+### 0016_distributed_ingestion (authored; not applied to live PostgreSQL in this environment)
+- **data_sources (alter)**: `sync_checkpoint` TEXT NULL; size-capped JSON progress written only by the job that still owns the source.
+- **connector_sync_jobs (alter)**: `deleted` INTEGER NOT NULL DEFAULT 0, `owner_token` VARCHAR(64) NULL, `idempotency_key` VARCHAR(128) NULL; unique `(data_source_id, idempotency_key)` for at-most-once sync requests.
+- **index_outbox**: id, organization_id/document_id/ingestion_job_id FKs, operation, status (`pending|vectors_ready|done|failed`), point_ids JSON text, chunk_count, content_hash, attempts, last_error, available_at, timestamps; indexes on organization/document/status/available_at. Reconciler-owned, not a second source of truth.
 
 ### Vector and lexical indexes
 - Qdrant point payload now includes `organization_id`, `document_id`, `chunk_id`, `chunk_index`, `text`, `section_heading`, `parent_chunk_id`, `content_hash`, `token_count`, `chunk_strategy`, `document_version`, `access_scope`, `source_id`, metadata. Retrieval applies organization/access/document/source/version filters.

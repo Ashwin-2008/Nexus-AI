@@ -22,6 +22,7 @@ import {
   approveAgentAction,
   cancelAgentExecution,
   createAgentExecution,
+  exportReport,
   listAgentExecutions,
   listExecutionSteps,
   listPendingApprovals,
@@ -88,6 +89,7 @@ export default function AgentControlCenter() {
   const [error, setError] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [exporting, setExporting] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     setLoading(true)
@@ -174,6 +176,29 @@ export default function AgentControlCenter() {
     }
   }
 
+
+  async function exportExecution(execution: AgentExecution, format: 'pdf' | 'docx' | 'xlsx' | 'csv') {
+    setExporting(`${execution.id}:${format}`)
+    setError(null)
+    setMessage(null)
+    try {
+      await exportReport(
+        execution.id,
+        {
+          title: execution.request.slice(0, 140) || 'NEXUS AI execution',
+          type: 'agent_execution',
+          execution: execution.result ?? {},
+        },
+        format,
+      )
+      setReports(await listReports())
+      setMessage(`Report exported as ${format.toUpperCase()} and added to Generated reports.`)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Report export failed')
+    } finally {
+      setExporting(null)
+    }
+  }
   async function decide(approval: AgentApproval, action: 'approve' | 'reject') {
     setBusy(approval.id)
     setError(null)
@@ -275,6 +300,24 @@ export default function AgentControlCenter() {
                       </details>
                     )}
 
+
+                    {execution.status === 'succeeded' && execution.result && (
+                      <div className="nx-row" style={{ gap: 6, marginTop: 10, flexWrap: 'wrap' }}>
+                        <span className="nx-xs nx-muted" style={{ marginRight: 4 }}>Export</span>
+                        {(['pdf', 'docx', 'xlsx', 'csv'] as const).map((format) => (
+                          <Button
+                            key={format}
+                            size="sm"
+                            variant="outline"
+                            loading={exporting === `${execution.id}:${format}`}
+                            disabled={exporting !== null}
+                            onClick={() => void exportExecution(execution, format)}
+                          >
+                            {format.toUpperCase()}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
                     {execution.result?.format === 'markdown' && (
                       <Link to="/app/reports" className="nx-btn nx-btn--outline nx-btn--sm" style={{ marginTop: 10 }}>
                         <FileText size={12} /> Open generated report

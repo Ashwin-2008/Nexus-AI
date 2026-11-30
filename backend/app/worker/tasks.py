@@ -52,7 +52,7 @@ def enqueue_connector_sync(db, source, job) -> str | None:
     try:
         task = sync_connector_task.apply_async(
             kwargs={"source_id": str(source.id), "job_id": str(job.id)},
-            queue="ingestion",
+            queue="connectors",
         )
         return task.id
     except Exception as e:  # broker unavailable, etc.
@@ -157,6 +157,25 @@ if celery_app is not None:
 else:
 
     def sync_connector_task(*args, **kwargs):  # type: ignore[no-redef]
+        raise RuntimeError("Celery is not available")
+
+
+if celery_app is not None:
+
+    @celery_app.task(name="app.worker.tasks.reconcile_index", bind=True, acks_late=True, max_retries=1)
+    def reconcile_index_task(self):  # type: ignore[no-redef]
+        """Verify PostgreSQL chunk rows against Qdrant and repair drift."""
+        from app.services.index_reconciliation import reconcile_index
+
+        db = db_session.SessionLocal()
+        try:
+            return reconcile_index(db)
+        finally:
+            db.close()
+
+else:
+
+    def reconcile_index_task(*args, **kwargs):  # type: ignore[no-redef]
         raise RuntimeError("Celery is not available")
 
 

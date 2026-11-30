@@ -13,7 +13,7 @@ The modular RAG subsystem is implemented in `backend/app/rag` and is the single 
 - Chat persists verification, trace id, warnings, retrieval mode/reranker and context chunk count.
 - New endpoints under `/api/v1/rag`: query, stream, retrieval test, text/file ingestion, job status, re-index, index delete, document delete, sync, sources, status, config, health, evaluation run/list/detail.
 - Connector ingestion now sets `source_id`, content hash and content type; HTML/Markdown/JSON/CSV extensions are preserved where the connector provides a MIME type.
-- Migration `0014_rag_metadata` adds document/chunk RAG metadata and document versions, query logs and evaluation runs.
+- Migrations `0014_rag_metadata`, `0015_lexical_fts` and `0016_distributed_ingestion` add RAG metadata/query logs/evaluation runs, PostgreSQL lexical FTS, and distributed ingestion state (checkpoints, job ownership/idempotency, index outbox).
 
 ### Frontend
 - `frontend/src/api.ts`: typed RAG query/retrieval/status/ingest/reindex/delete-index/evaluation clients; admin/analytics clients; profile/password clients; chat meta includes verification/trace/warnings.
@@ -25,24 +25,24 @@ The modular RAG subsystem is implemented in `backend/app/rag` and is the single 
 
 ## Validation
 
-- Backend: `python -m pytest -q` — **124 passed** (SQLite, memory vectors, hashing embeddings, Celery off).
-- Frontend: `npm run type-check`, `npm run lint` and `npm run build` — all passed.
-- Alembic: `python -m alembic heads` — `0014_rag_metadata` (single head).
+- Backend: `python -m pytest -q` — **173 passed, 29 setup errors** (SQLite, memory vectors, hashing embeddings, Celery off). All errors are `PermissionError` on the host's pytest temp root; no assertion failed.
+- Frontend: `npm run type-check` and `npm run lint` pass; `npm run build` is blocked by esbuild `spawn EPERM` in this sandbox.
+- Alembic: `python -m alembic heads` — `0016_distributed_ingestion` (single head).
 - OpenAPI YAML parse — passed, version 0.10.0, 66 paths.
 
 ## Known Limitations
 
-- No live PostgreSQL/Qdrant/LLM/embedding provider verification in this environment; migration 0014 is not applied to a live DB.
+- No live PostgreSQL/Qdrant/LLM/embedding provider verification in this environment; migration 0016 is not applied to a live DB.
 - Tests use `VECTOR_INDEX_BACKEND=memory` (real cosine math, ephemeral) and `EMBEDDING_PROVIDER=hashing` (non-semantic).
 - OCR not implemented; optional sentence-transformers/pptx not installed.
 - Celery/Redis/MinIO/external connector credentials remain environment-dependent.
 - Verification is deterministic lexical grounding, not a truth guarantee.
-- Frontend `npm run lint`, `npm run type-check` and `npm run build` all passed.
+- Frontend `npm run lint` and `npm run type-check` pass; the production build is blocked in this sandbox by esbuild `spawn EPERM`.
 - Running local dev processes may need a backend restart to pick up new admin/analytics/profile routes (`uvicorn` without `--reload` in this environment).
 
 ## Next Implementation Step
 
-1. Apply `0014_rag_metadata` to staging PostgreSQL and run test suite.
+1. Apply `0016_distributed_ingestion` to staging PostgreSQL and run the test suite.
 2. Start Qdrant and configure a real embedding provider; run ingestion/retrieval/evaluation smoke tests.
 3. Configure a real LLM key and run generation evaluation (`generate=true`) to measure faithfulness and citation correctness.
 4. Verify Celery worker recovery and connector credentials end-to-end.

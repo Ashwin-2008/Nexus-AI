@@ -1,12 +1,15 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import settings
+from app.core.ratelimit import rate_limit
 from app.db.session import get_db
 from app.models.document import Document, DocumentStatus, IngestionJob
 from app.models.user import User
@@ -106,6 +109,7 @@ async def _handle_upload(
     file: UploadFile,
     db: Session,
     current_user: User,
+    response: Response,
 ):
     filename = file.filename or "upload"
     content_type = file.content_type or "application/octet-stream"
@@ -114,6 +118,23 @@ async def _handle_upload(
         validate_upload(filename, content_type, len(data), data)
     except FileValidationError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"code": "invalid_file", "message": str(e)})
+
+    digest = hashlib.sha256(data).hexdigest()
+    if settings.upload_dedupe_enabled:
+        duplicate = (
+            db.query(Document)
+            .filter(
+                Document.organization_id == current_user.organization_id,
+                Document.content_hash == digest,
+                Document.status == DocumentStatus.completed,
+            )
+            .order_by(Document.created_at.desc())
+            .first()
+        )
+        if duplicate is not None:
+            # Idempotent upload: identical bytes are already indexed for this tenant.
+            response.headers["X-Nexus-Duplicate-Of"] = str(duplicate.id)
+            return _doc_to_read(duplicate, db)
 
     try:
         storage_path, storage_backend = secure_store(current_user.organization_id, filename, data, content_type=content_type)
@@ -143,24 +164,30 @@ async def _handle_upload(
 
 
 @router.post("/upload", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
+@rate_limit(settings.upload_rate_limit)
 async def upload_document(
+    request: Request,
+    response: Response,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return await _handle_upload(background_tasks, file, db, current_user)
+    return await _handle_upload(background_tasks, file, db, current_user, response)
 
 
 @compat_router.post("/upload", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
+@rate_limit(settings.upload_rate_limit)
 async def upload_document_compat(
+    request: Request,
+    response: Response,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Compatibility alias for /api/v1/upload (see integration-spec)."""
-    return await _handle_upload(background_tasks, file, db, current_user)
+    return await _handle_upload(background_tasks, file, db, current_user, response)
 
 
 @router.get("", response_model=DocumentList)

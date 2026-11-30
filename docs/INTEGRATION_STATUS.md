@@ -1,6 +1,6 @@
 # Nexus AI – Integration Status
 
-Last updated: 2026-11-21 (RAG subsystem integration; Supabase storage + Render/Vercel deployment)
+Last updated: 2026-11-30 (distributed ingestion milestone 2; RAG subsystem; Supabase storage + Render/Vercel deployment)
 
 ## Ownership
 - Frontend: Cline (VS Code) — `frontend/`
@@ -34,7 +34,13 @@ Last updated: 2026-11-21 (RAG subsystem integration; Supabase storage + Render/V
 | Ingestion job polling/re-index/delete index/sync | ✅ | `tests/test_rag_pipeline.py` |
 | Evaluation metrics and persistence | ✅ | Recall/Precision/MRR/NDCG + `/rag/evaluation/run` integration test |
 | Frontend RAG console + chat verification badges | ✅ verified | `pages/rag.tsx`, `pages/chat.tsx`, `src/api.ts`; type-check, lint and production build passed |
-| Migration `0014_rag_metadata` | ⚠️ authored, head singular | `alembic heads` → `0014_rag_metadata`; live PostgreSQL not available |
+| Migration `0016_distributed_ingestion` | ⚠️ authored, head singular | down_revision `0015_lexical_fts`; live PostgreSQL not available |
+| Optional Redis embedding cache | ✅ fake-Redis verified / ⚠️ live Redis not verified | cache hit/miss/corruption/timeout tests; `EMBEDDING_CACHE_BACKEND=auto` degrades to memory |
+| Per-source distributed sync lock | ✅ fake-Redis verified / ⚠️ live Redis not verified | exclusivity, token-owned renewal/release, lock-held sync result, process-local fallback |
+| Incremental connector checkpoints | ✅ unit-verified | website ETag/304/404, GitHub tree/blob SHA, PostgreSQL/MySQL cursor binding, IMAP UIDVALIDITY/UID |
+| Durable index outbox + reconciliation | ✅ unit-verified / ⚠️ live Qdrant not verified | outbox transactionality, re-embed missing points, orphan cleanup, retry/backoff, active-document skip |
+| Idempotent sync requests | ✅ | unique `(data_source_id, idempotency_key)`; replay returns the existing job |
+| Stage benchmark harness | ✅ synthetic execution / ⚠️ no staging run | `scripts/benchmark_ingestion_stages.py` labels database/vector/provider; local SQLite numbers only |
 | Supabase Storage backend | ✅ unit-verified | `tests/test_storage_supabase.py` (mocked HTTP): upload/upsert, bucket auto-create, download, delete prefixes, HEAD+Range existence, health, factory precedence |
 | Deployment blueprint | ✅ config-validated | `render.yaml`; `docker compose config` clean after MinIO removal; see `docs/DEPLOYMENT.md` |
 | Frontend 3D redesign + dual theme | ✅ verified | `src/styles.css`, `src/theme.tsx`, `components/nx.tsx`, all pages; type-check/lint/build passed |
@@ -56,7 +62,7 @@ Last updated: 2026-11-21 (RAG subsystem integration; Supabase storage + Render/V
 ```
 cd backend
 python -m pytest -q
-# 148 passed, 1 qdrant-client compatibility warning
+# 173 passed, 29 setup errors (Windows pytest temp-root PermissionError; no assertion failures)
 ```
 
 Environment uses SQLite in-memory, `INGESTION_USE_CELERY=false`, `STORAGE_BACKEND=local`, `VECTOR_INDEX_BACKEND=memory`, `EMBEDDING_PROVIDER=hashing`.
@@ -65,24 +71,24 @@ Environment uses SQLite in-memory, `INGESTION_USE_CELERY=false`, `STORAGE_BACKEN
 
 ```
 cd frontend
-npm run type-check   # passed
-npm run lint         # passed
-npm run build        # passed
+npm run type-check   # passed (2026-11-30)
+npm run lint         # passed (2026-11-30)
+npm run build        # blocked by host sandbox: esbuild spawn EPERM (code type-checks/lints)
 ```
 
 The redesigned frontend uses a Tailwind v4 + custom CSS design system, persisted dark/light themes, and live API calls for every page. Vite proxies `/api` to the local backend by default.
 
 ## Migration Status
 
-- New revision: `0014_rag_metadata` (down_revision `0013_reports`).
+- Current head: `0016_distributed_ingestion` (down_revision `0015_lexical_fts`), which adds sync checkpoints/owner tokens/idempotency and `index_outbox`.
 - Historical revisions unchanged.
-- Not applied to live PostgreSQL here. Apply with `alembic upgrade head` before deploying RAG endpoints against Postgres.
+- Not applied to live PostgreSQL here. Apply with `alembic upgrade head` before deploying distributed ingestion against Postgres.
 
 ## Known Integration Gaps
 
 - No live Qdrant collection verification; memory backend is process-local and loses data on restart.
-- No live embedding/LLM provider; answers in test runs are labelled extractive fallbacks.
+- No live embedding/LLM provider; answers in test runs are labelled extractive fallbacks. The distributed cache/lock and outbox reconciliation use fakes/in-memory indexes, not live Redis/Qdrant.
 - Optional `sentence-transformers` cross-encoder and PPTX library are not installed; paths report unavailability.
-- OCR for scanned PDFs is not implemented (explicit error).
-- Postgres tsvector lexical backend not implemented (BM25 over bounded chunk rows currently).
-- Large-corpus performance and evaluation quality require live data.
+- SQL/IMAP incremental sync cannot detect source-side deletions; use a full sync for authoritative cleanup.
+- Website/GitHub deletion detection is conservative and cannot see soft-404s or truncated trees.
+- Large-corpus performance and evaluation quality require live data; no staging benchmark has been run.

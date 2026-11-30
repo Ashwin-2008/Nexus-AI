@@ -1,0 +1,54 @@
+groups:
+  - name: nexus-rag
+    rules:
+      - alert: NexusProviderErrors
+        expr: increase(nexus_rag_provider_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Embedding or LLM provider errors are occurring"
+          description: "{{ $value }} provider errors in the last 5 minutes; check quotas and credentials."
+
+      - alert: NexusUnsupportedAnswerRateHigh
+        expr: |
+          sum(rate(nexus_rag_verification_total{status=~"unsupported|conflicting"}[15m]))
+            / clamp_min(sum(rate(nexus_rag_verification_total[15m])), 0.001) > 0.2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 20% of verified answers are unsupported or conflicting"
+          description: "Retrieval quality or prompt/grounding drifted; inspect rag_query_logs."
+
+      - alert: NexusRetrievalLatencyHigh
+        expr: histogram_quantile(0.95, sum(rate(nexus_rag_retrieval_seconds_bucket[5m])) by (le)) > 5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 retrieval latency above 5 seconds"
+
+      - alert: NexusIngestionLatencyHigh
+        expr: histogram_quantile(0.95, sum(rate(nexus_rag_ingestion_seconds_bucket[10m])) by (le)) > 120
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 ingestion latency above 2 minutes"
+
+      - alert: NexusApiDown
+        expr: up{job="nexus-backend"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Nexus API is not scrapeable"
+
+      - alert: NexusNoRagTraffic
+        expr: sum(increase(nexus_rag_queries_total[1h])) == 0
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: "No RAG queries in the last hour"

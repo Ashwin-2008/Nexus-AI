@@ -12,6 +12,7 @@ same status semantics.
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
@@ -30,6 +31,7 @@ from app.rag.exceptions import (
     ParsingError,
     ValidationError,
 )
+from app.rag.ingestion.content_security import redact_pii
 from app.rag.ingestion.deduplication import find_duplicates
 from app.rag.ingestion.metadata_extractor import enrich_metadata, file_hash
 from app.rag.ingestion.validators import validate_document
@@ -37,7 +39,16 @@ from app.rag.ingestion.versioning import next_version, record_version
 from app.rag.loaders import LoaderContext
 from app.rag.parsing.parser import DocumentParser
 from app.rag.types import ChunkRecord, IngestionOutcome
+from app.services.index_reconciliation import (
+    create_index_intent,
+    mark_index_persisted,
+    mark_vectors_failed,
+    mark_vectors_ready,
+)
 from app.services.vector_index import get_vector_index
+
+
+logger = logging.getLogger(__name__)
 
 
 class IngestionPipeline:
@@ -104,6 +115,12 @@ class IngestionPipeline:
             },
         )
         timings["parse_ms"] = _ms(stage)
+
+        if self.config.pii_redaction:
+            # Length-preserving mask: chunk offsets and citation spans stay valid.
+            parsed.text, redacted = redact_pii(parsed.text)
+            if redacted:
+                parsed.warnings.append(f"masked {redacted} PII span(s) before chunking")
 
         # Prefer the user/connector supplied title over the filename the parser
         # infers. It is used for citation labels and contextual embeddings.
@@ -173,14 +190,26 @@ class IngestionPipeline:
         stage = time.monotonic()
         index = self.vector_index
         index.ensure_collection()
-        # Remove stale points first so shrinking document versions cannot leave orphans.
-        index.delete_document(str(document.organization_id), str(document.id))
+        # Durable intent, committed before the destructive vector write: a
+        # crash from here on leaves recoverable evidence in PostgreSQL.
+        outbox = create_index_intent(
+            db,
+            document,
+            [chunk.chunk_id for chunk in indexable],
+            digest,
+            len(indexable),
+        )
         try:
+            # Remove stale points first so shrinking document versions cannot leave orphans.
+            index.delete_document(str(document.organization_id), str(document.id))
             index.upsert_chunks([chunk.to_vector_payload() for chunk in indexable], vectors)
-        except Exception:
-            # Keep relational and vector state consistent: no stale lexical rows either.
-            db.query(DocumentChunk).filter(DocumentChunk.document_id == document.id).delete(synchronize_session=False)
+        except Exception as exc:
+            # The previous chunk rows are left untouched: if this document was
+            # already indexed, the reconciler can restore the last good version
+            # from them instead of leaving a partially written vector set.
+            mark_vectors_failed(db, outbox, exc)
             raise
+        mark_vectors_ready(db, outbox)
         timings["index_ms"] = _ms(stage)
 
         stage = time.monotonic()
@@ -217,6 +246,11 @@ class IngestionPipeline:
         }
         if warnings:
             metadata["ingestion_warnings"] = _dedupe(warnings)
+
+        # Same transaction as the chunk rows: a failed commit rolls this back to
+        # vectors_ready, so the outbox never claims a persistence that did not
+        # happen.
+        mark_index_persisted(db, outbox)
 
         record_version(
             db,

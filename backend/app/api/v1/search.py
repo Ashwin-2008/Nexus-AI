@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import settings
+from app.core.ratelimit import rate_limit
 from app.db.session import get_db
 from app.models.user import User
 from app.services import search_service
@@ -35,7 +37,9 @@ class SearchResponse(BaseModel):
 
 
 @router.get("", response_model=SearchResponse)
+@rate_limit(settings.search_rate_limit)
 def search(
+    request: Request,
     q: str = Query(..., min_length=1, max_length=512, description="Search query text"),
     mode: Literal["semantic", "lexical", "hybrid"] = Query("hybrid"),
     top_k: int = Query(8, ge=1, le=50),

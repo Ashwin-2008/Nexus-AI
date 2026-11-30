@@ -48,6 +48,11 @@ migrations and long-lived SQLAlchemy sessions behave predictably there.
 `alembic upgrade head` runs automatically from `backend/Dockerfile`, so the
 tables appear in the Supabase Table Editor on the first deploy.
 
+Milestone 2 adds migration `0016_distributed_ingestion` (nullable connector
+checkpoint/owner/idempotency columns plus the `index_outbox` table). Apply it
+**before** rolling out the new API/worker image; old code ignores the additive
+columns, so a brief mixed-version window is safe.
+
 ## 2. Supabase — Storage
 
 1. **Project Settings → API** → copy `Project URL` and the `service_role` key.
@@ -89,6 +94,17 @@ TLS is enabled automatically for `rediss://` in
 `backend/app/worker/celery_app.py`. Free-tier command/connection limits apply to
 the worker's persistent connection and heartbeats.
 
+Redis also backs the **optional distributed embedding cache** and the
+**per-source sync lock**. Both fail open: if Redis is unreachable the cache
+degrades to the process-local LRU, the lock degrades to a process-local lock,
+and ingestion continues. Set `EMBEDDING_CACHE_BACKEND=memory` or
+`SOURCE_LOCK_ENABLED=false` to disable the Redis paths deliberately. The API and
+worker must use the same Redis database for cross-process cache hits and locks.
+
+Lock TTL and renewal must be configured together:
+`SOURCE_LOCK_RENEW_SECONDS` (default 60) must be **smaller** than
+`SOURCE_LOCK_TTL_SECONDS` (default 1800); startup rejects an invalid pair.
+
 ## 4. Qdrant — vector index
 
 The backend needs a vector store. The compose file runs one locally; in
@@ -109,6 +125,40 @@ Collection dimensions follow the configured embedding model; changing the
 model requires re-indexing (`POST /api/v1/rag/documents/{id}/reindex`). The
 collection is created on first ingestion; an existing collection with a
 different vector size is rejected rather than silently mixed.
+
+### Index outbox and reconciliation
+
+Migration `0016_distributed_ingestion` adds `index_outbox`. The ingestion
+pipeline commits an intent before touching Qdrant and marks it `done` in the
+same transaction as the PostgreSQL chunk rows. A crash, Qdrant outage or failed
+commit therefore leaves a repairable `vectors_ready` row instead of silent
+divergence.
+
+Enable the repair loop with either:
+
+```bash
+# manual / cron
+cd backend && python scripts/reconcile_index.py --limit 100 --grace-seconds 60
+```
+
+or a Celery beat schedule:
+
+```env
+INDEX_RECONCILE_INTERVAL_SECONDS=300
+```
+
+Reconciliation skips documents still being ingested, re-embeds missing points
+from committed chunk rows, deletes orphan points and retries with backoff up to
+`INDEX_OUTBOX_MAX_ATTEMPTS` (default 5). At the limit the row becomes terminal
+and leaves the automatic scan; after fixing the cause, reset it explicitly:
+
+```sql
+UPDATE index_outbox
+SET status = 'pending', attempts = 0, available_at = now(), last_error = NULL
+WHERE status = 'failed';
+```
+
+It is safe to run repeatedly.
 
 ## 5. Render — API and worker
 
@@ -132,6 +182,12 @@ instead of sitting at `queued`/`0 ingested` forever. You can also set
 Add a **Pre-Deploy Command** of `alembic upgrade head` if you deploy more than
 one API instance, so migrations run once instead of per instance.
 
+Reconciliation needs either a scheduled command or a beat process. Render does
+not create a beat service from `render.yaml`; use a scheduled job that runs
+`python scripts/reconcile_index.py --limit 100` every few minutes, or deploy the
+worker image with `celery -A app.worker.celery_app.celery_app beat` and set
+`INDEX_RECONCILE_INTERVAL_SECONDS=300` on that service.
+
 If you deploy with Render's **Python** runtime instead of the blueprint's
 Dockerfile, Render's default start command skips migrations, so a fresh database
 stays empty and every write fails with `relation "users" does not exist`. Use:
@@ -148,6 +204,9 @@ Required API environment:
 
 ```env
 SECRET_KEY=<generated>
+ENVIRONMENT=production
+DOCS_ENABLED=false
+METRICS_TOKEN=<generated>
 DATABASE_URL=postgresql+psycopg://...
 SUPABASE_URL=https://<ref>.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=<service-role-key>
@@ -161,8 +220,15 @@ OPENAI_API_KEY=<key>
 OPENAI_BASE_URL=https://api.groq.com/openai/v1
 LLM_PROVIDER=openai_compatible
 LLM_MODEL=openai/gpt-oss-120b
-EMBEDDING_PROVIDER=hashing   # or a real embeddings provider
+EMBEDDING_PROVIDER=openai_compatible
+EMBEDDING_BASE_URL=https://api.openai.com/v1
+EMBEDDING_API_KEY=<embeddings-provider-key>
+EMBEDDING_MODEL=text-embedding-3-small
+EMBEDDING_DIMENSIONS=1536
+RATE_LIMIT_ENABLED=true
 ```
+
+`SECRET_KEY` and `JWT_SECRET` are interchangeable: the settings model accepts either name, and `docker-compose.yml` maps `JWT_SECRET` onto `SECRET_KEY`. Use one value everywhere; changing it invalidates stored connector credentials.
 
 `EMBEDDING_PROVIDER=hashing` is deterministic but **not semantic**: retrieval is
 keyword-only and paraphrased questions can return no evidence. The API reports
@@ -188,8 +254,65 @@ vectors cannot be mixed with 1536-dimension embeddings.
 404: a retired model is replaced automatically, with a warning in the API log.
 
 The worker receives the same database, storage, Redis, Qdrant, LLM and embedding
-variables through `fromGroup: nexus-shared`, plus `WORKER_CONCURRENCY=2`.
+variables through `fromGroup: nexus-shared`, plus `WORKER_CONCURRENCY=2` and the
+ingestion throughput knobs recorded in `render.yaml`
+(`CONNECTOR_INGEST_CONCURRENCY=4`, `EMBEDDING_MAX_CONCURRENCY=2`,
+`VECTOR_UPSERT_BATCH_SIZE=256`, `RAG_EMBEDDING_CACHE_SIZE=2048`,
+`EMBEDDING_CACHE_BACKEND=auto`, `SOURCE_LOCK_ENABLED=true`,
+`INDEX_OUTBOX_ENABLED=true`, `INDEX_RECONCILE_BATCH_SIZE=25`).
 `CORS_ORIGINS` belongs to the same group but only the API reads it.
+
+
+
+The worker image consumes four queues: `ingestion,connectors,agents,default`. A connector
+sync can no longer starve document ingestion; to scale them independently deploy an extra
+worker with `-Q connectors` (or `-Q ingestion`) instead of raising both concurrency values.
+
+### Environment changes that now gate startup or behaviour
+
+| Variable | Default | Production action |
+|---|---|---|
+| `ENVIRONMENT` | `development` | Set to `production`; activates the guards below. |
+| `SECRET_KEY` | `change-me-in-production` | At least 24 random characters **before** first boot; startup fails otherwise. |
+| `DOCS_ENABLED` | off in production | Leave unset/`false`; `/docs`, `/redoc` and `/openapi.json` return 404. |
+| `METRICS_TOKEN` | empty | Random token. In production `/metrics` returns 404 without it (or set `METRICS_PUBLIC=true`). |
+| `EMBEDDING_PROVIDER` | `hashing` | Use a real provider: `hashing` now **fails startup** unless `ALLOW_HASHING_EMBEDDINGS_IN_PRODUCTION=true`. |
+| `EMBEDDING_DIMENSIONS` | provider default | Must match the model; changing it needs a new collection name and a reindex. |
+| `VECTOR_INDEX_BACKEND` | `qdrant` | `memory` is refused in production. |
+| `RATE_LIMIT_ENABLED` | `true` | Keep enabled. Defaults: 20/min auth, 5/min register, 60/min chat, 30/min upload, 120/min search, 120/min RAG. |
+| `RAG_FUSION` | `rrf` | `rrf` or `weighted` (0.6 dense / 0.4 lexical after min-max normalisation). |
+| `RAG_PII_REDACTION` | `false` | Set `true` for regulated corpora; masks emails/phones/cards/SSNs before chunking. |
+| `UPLOAD_DEDUPE_ENABLED` | `true` | Identical re-uploads return the existing document (`X-Nexus-Duplicate-Of`). |
+| `AGENT_LLM_PLANNING` | `false` | Optional LLM plan refinement over the deterministic allow-list; falls back safely. |
+| `SECURITY_HEADERS_ENABLED` / `HSTS_ENABLED` | `true` | Keep enabled; HSTS is only emitted when `ENVIRONMENT=production`. |
+| `CONNECTOR_INGEST_CONCURRENCY` | `4` | Documents ingested in parallel per sync (1-16). Requires PostgreSQL; SQLite falls back to 1. See `docs/INGESTION_PERFORMANCE.md`. |
+| `EMBEDDING_MAX_CONCURRENCY` | `2` | Embedding batches in flight per document (1-16); keep within the provider's rate limit. |
+| `VECTOR_UPSERT_BATCH_SIZE` | `256` | Points per Qdrant upsert (1-2048); lower it if Qdrant rejects large requests. |
+| `RAG_EMBEDDING_CACHE_SIZE` | `2048` | Local embedding cache entries per worker process. |
+| `EMBEDDING_CACHE_BACKEND` | `auto` | `auto` uses Redis when `REDIS_URL` is set and reachable; `memory`/ `redis` force a mode. A corrupt entry is a miss. |
+| `EMBEDDING_CACHE_TTL_SECONDS` | `604800` | Redis vector TTL (60–7776000). |
+| `EMBEDDING_CACHE_VERSION` | `v1` | Change to invalidate every shared vector cache key. |
+| `SOURCE_LOCK_ENABLED` | `true` | One sync per source across processes; `false` uses an always-acquired local no-op. |
+| `SOURCE_LOCK_TTL_SECONDS` | `1800` | Lock lifetime (60–86400). |
+| `SOURCE_LOCK_RENEW_SECONDS` | `60` | Renewal interval (5–3600); must be smaller than the TTL. |
+| `INDEX_OUTBOX_ENABLED` | `true` | Durable index intents before vector writes. |
+| `INDEX_OUTBOX_MAX_ATTEMPTS` | `5` | Reconciliation retries before `failed` (1–20). |
+| `INDEX_RECONCILE_BATCH_SIZE` | `25` | Documents scanned per reconcile run (1–500). |
+| `INDEX_RECONCILE_INTERVAL_SECONDS` | `0` | Celery beat cadence; `0` = manual/cron only. |
+| `REDIS_SOCKET_TIMEOUT_SECONDS` | `2.0` | Fail-fast timeout for cache/lock probes (0.1–30). |
+
+Prometheus must now send the token; add this to the `nexus-backend` scrape job
+(`platform/monitoring/prometheus/prometheus.yml`):
+
+```yaml
+    authorization:
+      type: Bearer
+      credentials: <METRICS_TOKEN>
+```
+
+The alert rules in `platform/monitoring/prometheus/rules/nexus.yml` are mounted
+automatically by `docker-compose.yml`; for Grafana Cloud, import them as alert
+rules or paste them into the hosted Prometheus rule file.
 
 ## 6. Vercel — frontend
 
@@ -265,6 +388,15 @@ curl -s -H "Authorization: Bearer <jwt>" \
 3. Ingestion completes (`/api/v1/rag/ingestions/{job_id}` → `succeeded`).
 4. A RAG query returns chunks and citations, and a second organization cannot
    retrieve them (organization isolation).
+5. `GET /api/v1/rag/status` reports `cache_backend=redis` when Redis is
+   configured, and `cache_errors` is zero or transient.
+6. Trigger two syncs for one source quickly: the second returns `LOCK_HELD`
+   (HTTP 409/202 depending on the existing contract) instead of running twice.
+7. `SELECT status, count(*) FROM index_outbox GROUP BY status` shows no
+   permanently `pending`/`vectors_ready` backlog; run
+   `scripts/reconcile_index.py` and confirm it drains.
+8. Repeat a sync with the same `Idempotency-Key`: the API returns the same job
+   id, not a duplicate job.
 
 ## 9. Known limitations
 
@@ -278,3 +410,13 @@ curl -s -H "Authorization: Bearer <jwt>" \
   embedding provider before judging retrieval quality.
 - `alembic upgrade head` on container start is safe for a single API instance;
   use Render's pre-deploy command when scaling out.
+- Distributed cache and locks need a shared Redis. Without it they are
+  process-local, so two Render instances can duplicate work.
+- SQL and IMAP incremental syncs cannot detect deletions. Schedule a periodic
+  full sync for those sources when authoritative cleanup matters.
+- The in-process `BackgroundTasks` fallback cannot repair a crashed process;
+  the outbox reconciler is the recovery mechanism, not a substitute for a
+  worker.
+- Local synthetic benchmarks (SQLite, memory Qdrant, hashing embeddings) are
+  not staging evidence. Run `scripts/benchmark_ingestion_stages.py` against
+  PostgreSQL/Qdrant/a real provider before publishing latency claims.

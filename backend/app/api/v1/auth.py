@@ -1,10 +1,11 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.config import settings
+from app.core.ratelimit import rate_limit
 from app.core.security import get_password_hash, validate_password_policy, verify_password
 from app.db.session import get_db
 from app.models.user import User
@@ -22,14 +23,6 @@ from app.schemas.auth import (
 from app.services import auth_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
-try:
-    from slowapi import Limiter
-    from slowapi.util import get_remote_address
-
-    limiter = Limiter(key_func=get_remote_address, enabled=settings.rate_limit_enabled)
-except Exception:  # pragma: no cover
-    limiter = None
 
 
 def _client_ip(request: Request) -> str | None:
@@ -52,6 +45,7 @@ def _to_user_read(user: User) -> UserRead:
 
 
 @router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
+@rate_limit(settings.register_rate_limit)
 def register(payload: UserCreate, request: Request, db: Session = Depends(get_db)) -> UserRead:
     try:
         user = auth_service.create_user_with_org(db, payload, ip_address=_client_ip(request))
@@ -63,6 +57,7 @@ def register(payload: UserCreate, request: Request, db: Session = Depends(get_db
 
 
 @router.post("/login", response_model=Token)
+@rate_limit(settings.auth_rate_limit)
 def login(payload: UserLogin, request: Request, db: Session = Depends(get_db)) -> Token:
     user = auth_service.authenticate_user(db, payload.email, payload.password)
     if not user:
@@ -76,6 +71,7 @@ def login(payload: UserLogin, request: Request, db: Session = Depends(get_db)) -
 
 
 @router.post("/refresh", response_model=Token)
+@rate_limit(settings.auth_rate_limit)
 def refresh(payload: RefreshRequest, request: Request, db: Session = Depends(get_db)) -> Token:
     try:
         access_token, refresh_token, _user = auth_service.refresh_tokens(db, payload.refresh_token, ip_address=_client_ip(request))

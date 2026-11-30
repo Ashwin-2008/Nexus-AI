@@ -30,10 +30,51 @@ envVarGroups:
         sync: false
       - key: LLM_MODEL
         sync: false
+      # Production refuses EMBEDDING_PROVIDER=hashing: set this to a real
+      # OpenAI-compatible embeddings endpoint (base URL, key and model below).
       - key: EMBEDDING_PROVIDER
         sync: false
       - key: EMBEDDING_DIMENSIONS
         sync: false
+      - key: EMBEDDING_BASE_URL
+        sync: false
+      - key: EMBEDDING_API_KEY
+        sync: false
+      - key: EMBEDDING_MODEL
+        sync: false
+      # Distributed cache/lock/outbox knobs. REDIS_URL above enables the shared
+      # cache and cross-process source locks; without it both fall back locally.
+      - key: EMBEDDING_CACHE_BACKEND
+        value: auto
+      - key: EMBEDDING_CACHE_TTL_SECONDS
+        value: "604800"
+      - key: EMBEDDING_CACHE_VERSION
+        value: v1
+      - key: SOURCE_LOCK_ENABLED
+        value: "true"
+      - key: SOURCE_LOCK_TTL_SECONDS
+        value: "1800"
+      - key: SOURCE_LOCK_RENEW_SECONDS
+        value: "60"
+      - key: INDEX_OUTBOX_ENABLED
+        value: "true"
+      - key: INDEX_OUTBOX_MAX_ATTEMPTS
+        value: "5"
+      - key: INDEX_RECONCILE_BATCH_SIZE
+        value: "25"
+      - key: INDEX_RECONCILE_INTERVAL_SECONDS
+        value: "0"
+      - key: REDIS_SOCKET_TIMEOUT_SECONDS
+        value: "2.0"
+      # Bearer token Prometheus/Grafana must send to /metrics.
+      - key: METRICS_TOKEN
+        generateValue: true
+      - key: DOCS_ENABLED
+        value: "false"
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: RAG_FUSION
+        value: rrf
       - key: CORS_ORIGINS
         sync: false
       - key: RAG_RERANKER
@@ -100,5 +141,14 @@ services:
         value: openai_compatible
       - key: WORKER_CONCURRENCY
         value: "2"
+      # Per-sync parallelism; keep <= WORKER_CONCURRENCY * 2 on small plans.
+      - key: CONNECTOR_INGEST_CONCURRENCY
+        value: "4"
+      - key: EMBEDDING_MAX_CONCURRENCY
+        value: "2"
+      - key: VECTOR_UPSERT_BATCH_SIZE
+        value: "256"
+      - key: RAG_EMBEDDING_CACHE_SIZE
+        value: "2048"
       - key: LOG_LEVEL
         value: INFO

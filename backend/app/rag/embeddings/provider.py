@@ -39,9 +39,13 @@ class RagEmbeddingProvider:
         self.model = getattr(provider, "model", self.name)
         self.dimensions = int(getattr(provider, "dimensions", 0) or 0)
 
-        from app.rag.embeddings.cache import EmbeddingCache
+        from app.rag.embeddings.cache import get_shared_cache
 
-        self.cache = EmbeddingCache(max_entries=self.config.embedding_cache_size)
+        # Shared across pipeline instances: the same chunk text in a later sync
+        # or another document is a cache hit instead of a new provider call.
+        self.cache = get_shared_cache(
+            self.name, self.model, self.dimensions, max_entries=self.config.embedding_cache_size
+        )
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return self._embed(texts)
@@ -53,11 +57,18 @@ class RagEmbeddingProvider:
         return vectors[0]
 
     def info(self) -> dict[str, Any]:
+        cache_stats = self.cache.stats() if hasattr(self.cache, "stats") else {}
+        distributed = cache_stats.get("distributed") or {}
         return {
             "provider": self.name,
             "model": self.model,
             "dimensions": self.dimensions,
             "cache_entries": self.cache.size,
+            "cache_hits": self.cache.hits,
+            "cache_misses": self.cache.misses,
+            "cache_backend": distributed.get("backend", "memory"),
+            "cache_errors": int(distributed.get("errors", 0) or 0),
+            "batch_concurrency": int(getattr(self.config, "embedding_max_concurrency", 1) or 1),
             "semantic": self.name != "hashing",
             "note": "hashing is deterministic but non-semantic (CI/dev only)"
             if self.name == "hashing"
@@ -91,6 +102,7 @@ class RagEmbeddingProvider:
                 cleaned,
                 cache=self.cache,
                 batch_size=max(1, min(128, int(getattr(self.config, "embedding_batch_size", 64) or 64))),
+                max_workers=max(1, min(16, int(getattr(self.config, "embedding_max_concurrency", 1) or 1))),
             )
         except EmbeddingUnavailableError:
             raise

@@ -32,6 +32,7 @@ import {
   ragQuery,
   ragRunEvaluation,
   ragReindexDocument,
+  ragRetrievalTest,
   ragSources,
   ragStatus,
 } from '@/src/api'
@@ -108,6 +109,10 @@ export default function RagConsole() {
   const [error, setError] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [labMode, setLabMode] = useState<Mode>('hybrid')
+  const [labTopK, setLabTopK] = useState(8)
+  const [labResult, setLabResult] = useState<Awaited<ReturnType<typeof ragRetrievalTest>> | null>(null)
+  const [labRunning, setLabRunning] = useState(false)
 
   const [documents, setDocuments] = useState<RagSourceDocument[]>([])
   const [status, setStatus] = useState<RagStatus | null>(null)
@@ -192,6 +197,28 @@ export default function RagConsole() {
     }
   }
 
+
+  async function runRetrievalLab(event: React.FormEvent) {
+    event.preventDefault()
+    if (!query.trim() || labRunning) {
+      setError('Enter a query above, then run the retrieval lab.')
+      return
+    }
+    setLabRunning(true)
+    setError(null)
+    try {
+      setLabResult(await ragRetrievalTest(query.trim(), {
+        mode: labMode,
+        topK: labTopK,
+        includeEvidence: true,
+      }))
+    } catch (caught) {
+      setLabResult(null)
+      setError(caught instanceof Error ? caught.message : 'Retrieval test failed')
+    } finally {
+      setLabRunning(false)
+    }
+  }
   async function runEvaluation(event: React.FormEvent) {
     event.preventDefault()
     if (!evalQuery.trim() || !evalDocumentId) {
@@ -461,6 +488,48 @@ export default function RagConsole() {
                 </div>
               ) : (
                 <EmptyState icon={<Braces />} title="No evidence to inspect" description="Run a query to see the reranked evidence passed to the model." />
+              )}
+            </Card>
+
+            <Card
+              title="Retrieval lab"
+              subtitle="Diagnostics without generation: fusion, timings and raw evidence"
+              actions={<FlaskConical size={15} className="nx-muted" />}
+            >
+              <form onSubmit={runRetrievalLab} className="nx-stack" style={{ gap: 10 }}>
+                <div className="nx-grid nx-grid--2" style={{ gap: 10 }}>
+                  <Field label="Mode">
+                    <Select value={labMode} onChange={(event) => setLabMode(event.target.value as Mode)}>
+                      <option value="hybrid">Hybrid</option>
+                      <option value="dense">Dense</option>
+                      <option value="sparse">Sparse</option>
+                    </Select>
+                  </Field>
+                  <Field label="Top K">
+                    <Select value={labTopK} onChange={(event) => setLabTopK(Number(event.target.value))}>
+                      {[4, 8, 12, 20].map((value) => <option key={value} value={value}>{value}</option>)}
+                    </Select>
+                  </Field>
+                </div>
+                <div className="nx-row nx-row--between">
+                  <span className="nx-xs nx-muted">Uses the query typed above.</span>
+                  <Button type="submit" size="sm" variant="outline" loading={labRunning}><Play size={12} /> Test retrieval</Button>
+                </div>
+              </form>
+              {labResult && (
+                <div className="nx-stack" style={{ gap: 9, marginTop: 12 }}>
+                  <div className="nx-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                    <Badge tone="violet">{labResult.mode}</Badge>
+                    {labResult.reranker && <Badge>rerank: {labResult.reranker}</Badge>}
+                    <Badge>{labResult.evidence.length} evidence</Badge>
+                    {typeof labResult.timings.retrieval_ms === 'number' && <Badge>{Math.round(labResult.timings.retrieval_ms)} ms</Badge>}
+                    {labResult.queries_used.length > 1 && <Badge tone="info">{labResult.queries_used.length} queries</Badge>}
+                  </div>
+                  {!!labResult.warnings.length && <p className="nx-xs" style={{ margin: 0, color: 'var(--nx-warning)' }}>{labResult.warnings.join(' · ')}</p>}
+                  <div className="nx-stack" style={{ gap: 7 }}>
+                    {labResult.evidence.map((evidence, index) => <EvidenceCard key={`lab-${evidence.chunk_id}-${index}`} evidence={evidence} index={index} />)}
+                  </div>
+                </div>
               )}
             </Card>
 

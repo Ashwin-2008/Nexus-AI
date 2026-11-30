@@ -53,17 +53,29 @@ jobs:
           cache-dependency-path: backend/requirements.txt
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          pip install ruff mypy
 
+      # Lint and type checks are advisory today: they report findings without
+      # blocking a merge. Tests and the frontend build do block.
       - name: Lint (ruff)
-        run: ruff check . || true
+        continue-on-error: true
+        run: ruff check app/
 
       - name: Type check (mypy)
-        run: mypy app/ --ignore-missing-imports || true
+        continue-on-error: true
+        run: mypy app/ --ignore-missing-imports
+
+      - name: Validate migrations against PostgreSQL
+        env:
+          DATABASE_URL: postgresql+psycopg://nexus:ci_test_password@localhost:5432/nexus_test
+          JWT_SECRET: ci_jwt_secret_for_testing_only
+        run: alembic upgrade head
 
       - name: Run tests
         env:
-          DATABASE_URL: postgresql+asyncpg://nexus:ci_test_password@localhost:5432/nexus_test
+          DATABASE_URL: postgresql+psycopg://nexus:ci_test_password@localhost:5432/nexus_test
           REDIS_URL: redis://localhost:6379/0
           JWT_SECRET: ci_jwt_secret_for_testing_only
           QDRANT_URL: ""
@@ -71,7 +83,7 @@ jobs:
           MINIO_ACCESS_KEY: ci_minio_key
           MINIO_SECRET_KEY: ci_minio_secret
           OPENAI_API_KEY: ""
-        run: pytest tests/ -v --tb=short --junitxml=test-results.xml || true
+        run: pytest tests/ -v --tb=short --junitxml=test-results.xml
 
       - name: Upload test results
         uses: actions/upload-artifact@v4
@@ -101,10 +113,10 @@ jobs:
         run: npm ci
 
       - name: Type check
-        run: npm run type-check || true
+        run: npm run type-check
 
       - name: Lint
-        run: npm run lint || true
+        run: npm run lint
 
       - name: Build
         run: npm run build

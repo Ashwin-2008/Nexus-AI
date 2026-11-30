@@ -65,6 +65,8 @@ class RagConfig:
     # Ingestion / safety
     max_document_bytes: int = 25 * 1024 * 1024
     allowed_extensions: tuple[str, ...] = SUPPORTED_EXTENSIONS
+    # Mask emails/phones/cards/SSNs before chunking (length-preserving).
+    pii_redaction: bool = False
 
     # Observability / memory
     query_log_enabled: bool = True
@@ -76,6 +78,8 @@ class RagConfig:
     embedding_model: str = ""
     embedding_dimensions: int = 0
     embedding_batch_size: int = 64
+    embedding_max_concurrency: int = 2
+    vector_upsert_batch_size: int = 256
     llm_provider: str = "auto"
 
     warnings: tuple[str, ...] = field(default_factory=tuple)
@@ -122,6 +126,7 @@ class RagConfig:
             support_threshold=settings.rag_verification_support_threshold,
             partial_threshold=settings.rag_verification_partial_threshold,
             max_document_bytes=settings.rag_max_document_bytes,
+            pii_redaction=settings.rag_pii_redaction,
             query_log_enabled=settings.rag_query_log_enabled,
             embedding_cache_size=settings.rag_embedding_cache_size,
             memory_max_turns=settings.rag_memory_max_turns,
@@ -129,6 +134,8 @@ class RagConfig:
             embedding_model=settings.embedding_model,
             embedding_dimensions=settings.embedding_dimensions,
             embedding_batch_size=settings.embedding_batch_size,
+            embedding_max_concurrency=settings.embedding_max_concurrency,
+            vector_upsert_batch_size=settings.vector_upsert_batch_size,
             llm_provider=settings.llm_provider,
             warnings=tuple(warnings),
         )
@@ -160,6 +167,10 @@ class RagConfig:
             raise ConfigurationError("context_token_budget must be >= 500")
         if self.max_document_bytes <= 0:
             raise ConfigurationError("max_document_bytes must be positive")
+        if not 1 <= self.embedding_max_concurrency <= 16:
+            raise ConfigurationError("embedding_max_concurrency must be between 1 and 16")
+        if not 1 <= self.vector_upsert_batch_size <= 2048:
+            raise ConfigurationError("vector_upsert_batch_size must be between 1 and 2048")
 
     # -- helpers -------------------------------------------------------------
 

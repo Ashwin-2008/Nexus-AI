@@ -10,12 +10,14 @@ import json
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import settings
+from app.core.ratelimit import rate_limit
 from app.db.session import get_db
 from app.models.connector import DataSource
 from app.models.document import Document, DocumentChunk, IngestionJob
@@ -118,8 +120,10 @@ def _document_summary(document: Document) -> dict[str, Any]:
 
 
 @router.post("/query")
+@rate_limit(settings.rag_rate_limit)
 def rag_query(
     body: RagQueryIn,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -132,17 +136,19 @@ def rag_query(
 
 
 @router.post("/query/stream")
+@rate_limit(settings.rag_rate_limit)
 def rag_query_stream(
     body: RagQueryIn,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> StreamingResponse:
     scope = scope_from_user(current_user)
-    request = _request(body, scope)
+    rag_request = _request(body, scope)
 
     def event_stream():
         try:
-            for event in RagService().orchestrator.stream(db, scope, request):
+            for event in RagService().orchestrator.stream(db, scope, rag_request):
                 yield _sse(event["event"], event["data"])
         except Exception as exc:  # noqa: BLE001 — stream must always terminate with an event
             yield _sse("error", {"code": "rag_stream_failed", "message": str(exc)[:300]})
@@ -155,8 +161,10 @@ def rag_query_stream(
 
 
 @router.post("/retrieval/test")
+@rate_limit(settings.rag_rate_limit)
 def rag_retrieval_test(
     body: RagRetrievalIn,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -186,8 +194,10 @@ def rag_retrieval_test(
 
 
 @router.post("/ingest", status_code=status.HTTP_202_ACCEPTED)
+@rate_limit(settings.rag_rate_limit)
 def rag_ingest_text(
     body: RagIngestTextIn,
+    request: Request,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -214,7 +224,9 @@ def rag_ingest_text(
 
 
 @router.post("/ingest/file", status_code=status.HTTP_202_ACCEPTED)
+@rate_limit(settings.rag_rate_limit)
 async def rag_ingest_file(
+    request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     title: str | None = Form(default=None),

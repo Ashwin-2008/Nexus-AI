@@ -19,12 +19,14 @@ from __future__ import annotations
 import json
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import settings
+from app.core.ratelimit import rate_limit
 from app.db.session import get_db
 from app.models.chat import ChatMessage, Conversation
 from app.models.user import User
@@ -168,9 +170,11 @@ def _sse(event: str, data: dict) -> str:
 
 
 @router.post("/conversations/{conversation_id}/messages")
+@rate_limit(settings.chat_rate_limit)
 def create_message(
     conversation_id: uuid.UUID,
     body: MessageCreate,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

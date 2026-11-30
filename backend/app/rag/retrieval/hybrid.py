@@ -5,10 +5,11 @@ import logging
 
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.rag.config import RagConfig
 from app.rag.exceptions import EmbeddingUnavailableError, VectorStoreUnavailableError
 from app.rag.retrieval.dense import DenseRetriever
-from app.rag.retrieval.fusion import reciprocal_rank_fusion
+from app.rag.retrieval.fusion import reciprocal_rank_fusion, weighted_score_fusion
 from app.rag.retrieval.sparse import SparseRetriever
 from app.rag.types import EvidenceChunk, RagScope, RetrievalFilters
 
@@ -48,7 +49,14 @@ class HybridRetriever:
             logger.warning("%s — hybrid degrades to lexical", message)
             if warnings is not None:
                 warnings.append(message)
-        fused = reciprocal_rank_fusion([dense_hits, sparse_hits], top_k=limit)
+        if (settings.rag_fusion or "rrf").strip().lower() == "weighted":
+            # Weighted score fusion needs both legs; a missing dense leg is lexical-only.
+            fused = weighted_score_fusion(
+                [(0.6, dense_hits), (0.4, sparse_hits)] if dense_hits else [(1.0, sparse_hits)],
+                top_k=limit,
+            )
+        else:
+            fused = reciprocal_rank_fusion([dense_hits, sparse_hits], top_k=limit)
         for item in fused:
             item.mode = "hybrid"
         return fused

@@ -97,7 +97,14 @@ class OpenAICompatibleEmbeddingProvider:
                 try:
                     resp = httpx.post(url, headers=headers, json=payload, timeout=self.timeout)
                     if resp.status_code in (429, 500, 502, 503, 504):
-                        raise EmbeddingError(f"embedding API transient error HTTP {resp.status_code}")
+                        message = f"embedding API transient error HTTP {resp.status_code}"
+                        if attempt >= self.max_retries:
+                            raise EmbeddingError(
+                                f"{message} after {self.max_retries} attempts"
+                            )
+                        last_error = EmbeddingError(message)
+                        time.sleep(0.5 * (2 ** (attempt - 1)))
+                        continue
                     resp.raise_for_status()
                     body = resp.json()
                     data = body.get("data", [])

@@ -20,6 +20,13 @@ if Counter is not None and Histogram is not None:  # pragma: no branch
         "citations": Histogram("nexus_rag_citations", "Citations per answer"),
         "verification": Counter("nexus_rag_verification_total", "Verification outcomes", ["status"]),
         "provider_errors": Counter("nexus_rag_provider_errors_total", "Provider errors", ["component"]),
+        "embedding_cache": Counter(
+            "nexus_rag_embedding_cache_total", "Embedding cache outcomes", ["tier", "outcome"]
+        ),
+        "index_outbox": Counter(
+            "nexus_rag_index_outbox_total", "Index outbox operations", ["outcome"]
+        ),
+        "source_lock": Counter("nexus_rag_source_lock_total", "Source lock outcomes", ["outcome"]),
     }
 
 
@@ -56,3 +63,18 @@ def record_verification(status: str) -> None:
 def record_provider_error(component: str) -> None:
     if "provider_errors" in _METRICS:
         _METRICS["provider_errors"].labels(component=component).inc()
+
+
+def record_embedding_cache(tier: str, outcome: str, count: int = 1) -> None:
+    if "embedding_cache" in _METRICS:
+        _METRICS["embedding_cache"].labels(tier=tier, outcome=outcome).inc(max(0, count))
+
+
+def record_index_outbox(outcome: str) -> None:
+    if "index_outbox" in _METRICS:
+        _METRICS["index_outbox"].labels(outcome=outcome).inc()
+
+
+def record_source_lock(outcome: str) -> None:
+    if "source_lock" in _METRICS:
+        _METRICS["source_lock"].labels(outcome=outcome).inc()

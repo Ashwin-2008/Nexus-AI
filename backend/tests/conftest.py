@@ -21,11 +21,15 @@ os.environ["VECTOR_INDEX_BACKEND"] = "memory"
 os.environ["EMBEDDING_PROVIDER"] = "hashing"
 os.environ["SUPABASE_URL"] = ""
 os.environ["SUPABASE_SERVICE_ROLE_KEY"] = ""
+# No Redis in unit tests: locks must use the process-local fallback and the
+# embedding cache must stay memory-only, with no network timeouts.
+os.environ["REDIS_URL"] = ""
 
 from app.core.config import settings  # noqa: E402
 
 settings.secret_key = os.environ["SECRET_KEY"]
 settings.database_url = os.environ["DATABASE_URL"]
+settings.redis_url = ""
 
 from app.db.base import Base  # noqa: E402
 from app.db import session as db_session_module  # noqa: E402

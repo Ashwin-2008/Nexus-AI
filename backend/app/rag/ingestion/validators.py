@@ -12,6 +12,7 @@ from pathlib import Path
 
 from app.rag.config import RagConfig
 from app.rag.exceptions import UnsupportedDocumentError, ValidationError
+from app.rag.ingestion.content_security import contains_malware_signature
 
 ZIP_EXTENSIONS = {".docx", ".xlsx", ".pptx"}
 TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".csv", ".html", ".htm", ".json", ".eml"}
@@ -50,6 +51,8 @@ def validate_document(
         raise ValidationError(
             f"File exceeds the {config.max_document_bytes // (1024 * 1024)} MB ingestion limit"
         )
+    if contains_malware_signature(data):
+        raise ValidationError("File matched a known malware signature")
     _reject_executables(data)
     _check_magic(extension, data)
     if extension in ZIP_EXTENSIONS:
@@ -86,6 +89,8 @@ def _inspect_archive(data: bytes, extension: str) -> None:
         if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED:
             raise ValidationError("Archive expands beyond the safe ingestion limit")
         for entry in entries:
+            if entry.filename.lower().endswith("vbaproject.bin"):
+                raise ValidationError("Macro-enabled Office documents are not accepted")
             if entry.compress_size and entry.file_size / max(1, entry.compress_size) > 1000 and entry.file_size > 10 * 1024 * 1024:
                 raise ValidationError("Archive contains a suspiciously compressed entry")
     finally:

@@ -50,7 +50,7 @@ def route_request(request: str, has_sql: bool = False, has_source: bool = False)
         steps.append({"key": "workflow", "agent_id": "workflow", "description": "Coordinate authorized cross-source intelligence"})
     if has_sql or any(word in text for word in ("database", "sql", "table", "revenue", "sales", "customers")):
         steps.append({"key": "database", "agent_id": "database", "description": "Inspect and query the permitted database"})
-    if has_source or not steps or steps or any(word in text for word in ("document", "policy", "report", "knowledge", "summarize", "compare")):
+    if has_source or not steps or any(word in text for word in ("document", "policy", "report", "knowledge", "summarize", "compare")):
         steps.append({"key": "retrieval", "agent_id": "retrieval", "description": "Retrieve supporting organizational evidence"})
     if any(word in text for word in ("research", "across sources", "cross-source")):
         steps.append({"key": "research", "agent_id": "research", "description": "Combine evidence across permitted sources", "dependencies": [step["key"] for step in steps]})
